@@ -1,6 +1,6 @@
 # K3 远程显示器
 
-适用于 SpacemiT K3 Pico-ITX 和 Bianbu 4.0.9 的 labwc Wayland 桌面。Windows 客户端使用 Win32、GDI 和 FFmpeg 的 libavcodec、libswscale 进行进程内解码和像素格式转换。
+适用于 SpacemiT K3 Pico-ITX 和 Bianbu 4.0.9 的 labwc Wayland 桌面。Windows 客户端优先使用 FFmpeg D3D11VA 硬解 H.264，由 D3D11 视频处理器直接将解码纹理转换、缩放到 DXGI 交换链。设备或硬解格式不可用时使用 FFmpeg 软件解码、libswscale 和 GDI。
 
 ## 使用
 
@@ -20,7 +20,7 @@
 
 窗口内容区默认使用远程分辨率，屏幕工作区放不下时等比例缩小。拖动边框或四角调整大小时，窗口内容区保持远程画面的宽高比。点击画面后，客户端捕获键鼠并将指针限制在画面内。按 **Ctrl+Alt** 释放键鼠，连接保持打开。切换到其他窗口也会释放键鼠，再次点击画面即可继续控制。
 
-VKMS 图形桌面使用 H.264 受限可变码率（CVBR），根据启动参数自动选择目标码率和上限。
+VKMS 图形桌面使用 H.264 受限可变码率（CVBR），根据启动参数自动选择目标码率和上限。编码器的 QP 范围为 22～51，以限制静态桌面的大帧开销。低运动时实际码率可能低于目标，精细纹理可能损失部分细节。
 
 | 分辨率 | 帧率 | 目标码率 | 码率上限 |
 |---|---:|---:|---:|
@@ -76,7 +76,7 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 ## 工作方式
 
-视频协议为 `K3R2`，客户端和板端需一起更新。8 字节握手头包含协议标识和宽、高（各 16 位大端整数）。随后每个 H.264 访问单元前有 32 位大端字节长度，客户端收齐后直接提交给 libavcodec。
+视频协议为 `K3R2`，客户端和板端需一起更新。8 字节握手头包含协议标识和宽、高（各 16 位大端整数）。随后每个 H.264 访问单元前有 32 位大端字节长度，客户端收齐后直接提交给 libavcodec。GPU 呈现使用双缓冲 Flip Discard 交换链，最大排队帧数为 1。队列满时跳过本次呈现，下一次重绘选取最新解码帧。
 
 - 图形会话通过 wlr-randr 设置显示模式和获取鼠标映射。`WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面，远端画面才能包含光标。
 - `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。

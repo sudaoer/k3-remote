@@ -17,10 +17,14 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "video.h"
+
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
 static int width, height;
+static Video video;
 struct Frame {
+    std::shared_ptr<AVFrame> gpu;
     int w{}, h{};
     std::vector<Byte> pixels;
 };
@@ -84,13 +88,14 @@ struct Decoder {
         avcodec_free_context(&context);
     }
 
-    bool start() {
+    bool start(bool display) {
         const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
         if (!codec || !packet || !decoded) return false;
         context = avcodec_alloc_context3(codec);
         if (!context) return false;
         context->thread_count = 1;
         context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        if (display) video.enable(context, width, height);
         return avcodec_open2(context, codec, nullptr) == 0;
     }
 
@@ -113,6 +118,11 @@ struct Decoder {
         frame.w = decoded->width;
         frame.h = decoded->height;
         if (frame.w <= 0 || frame.h <= 0 || frame.w > 8192 || frame.h > 8192) return false;
+        if (decoded->format == AV_PIX_FMT_D3D11) {
+            frame.gpu = Video::retain(decoded);
+            return bool(frame.gpu);
+        }
+        frame.gpu.reset();
         scale = sws_getCachedContext(scale, frame.w, frame.h,
             static_cast<AVPixelFormat>(decoded->format), frame.w, frame.h, AV_PIX_FMT_BGRA,
             SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
@@ -293,24 +303,31 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         auto dc = BeginPaint(window, &ps);
         RECT r;
         GetClientRect(window, &r);
-        std::lock_guard guard(frameLock);
-        if (!current.pixels.empty() && !IsRectEmpty(&r)) {
+        std::unique_lock guard(frameLock);
+        if ((current.gpu || !current.pixels.empty()) && !IsRectEmpty(&r)) {
             int w = r.right, h = r.bottom;
             if (current.w * h > current.h * w) h = MulDiv(w, current.h, current.w);
             else w = MulDiv(h, current.w, current.h);
             int x = (r.right-w)/2, y = (r.bottom-h)/2;
-            BITMAPINFO info{};
-            auto &header = info.bmiHeader;
-            header.biSize = sizeof(header);
-            header.biWidth = current.w;
-            header.biHeight = -current.h;
-            header.biPlanes = 1;
-            header.biBitCount = 32;
-            StretchDIBits(dc, x, y, w, h, 0, 0, current.w, current.h,
-                          current.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
-            if (w != r.right || h != r.bottom) {
-                ExcludeClipRect(dc, x, y, x+w, y+h);
-                FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            if (current.gpu) {
+                auto frame = current.gpu;
+                guard.unlock();
+                if (!video.present(window, frame.get(), {x, y, x+w, y+h}, r))
+                    PostMessageW(window, streamEnd, 0, 0);
+            } else {
+                BITMAPINFO info{};
+                auto &header = info.bmiHeader;
+                header.biSize = sizeof(header);
+                header.biWidth = current.w;
+                header.biHeight = -current.h;
+                header.biPlanes = 1;
+                header.biBitCount = 32;
+                StretchDIBits(dc, x, y, w, h, 0, 0, current.w, current.h,
+                              current.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+                if (w != r.right || h != r.bottom) {
+                    ExcludeClipRect(dc, x, y, x+w, y+h);
+                    FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+                }
             }
         }
         EndPaint(window, &ps);
@@ -441,7 +458,7 @@ int wmain(int argc, wchar_t **argv) {
         return 1;
     }
     Decoder decoder;
-    if (!decoder.start()) {
+    if (!decoder.start(!test)) {
         fprintf(stderr, "无法初始化 H.264 解码器。\n");
         return 1;
     }

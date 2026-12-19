@@ -97,13 +97,16 @@ int main(int argc, char **argv)
     VencRcAttr rc = {
         .enRcMode = VENC_RC_MODE_CVBR,
         .u32BitRate = mbps * 1000000,
-        .u32MaxBitRate = mbps * 2000000
+        .u32MaxBitRate = mbps * 2000000,
+        .u32MinQp = 22,
+        .u32MaxQp = 51
     };
     VencChnAttr attr = {
         .eCodecType = MPP_STREAM_CODEC_H264, .eInputPixelFormat = MPP_PIXEL_FORMAT_BGRA,
         .eFrameBufMode = VENC_FRAME_BUF_DMABUF_EXTERNAL,
         .u32Width = width, .u32Height = height, .u32Align = 16,
-        .u32FrameRate = fps, .u32Gop = fps, .u32Bitrate = rc.u32BitRate, .eRcMode = rc.enRcMode
+        .u32FrameRate = fps, .u32Gop = fps, .u32Bitrate = rc.u32BitRate, .eRcMode = rc.enRcMode,
+        .u32MinQp = rc.u32MinQp, .u32MaxQp = rc.u32MaxQp
     };
     int ret = SYS_Init();
     if (ret) goto end;
