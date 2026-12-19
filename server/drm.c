@@ -107,17 +107,25 @@ static int linear_rgb(const struct drm_mode_fb_cmd2 *f)
            !f->modifier[0] && f->pitches[0] >= f->width * 4;
 }
 
+static uint32_t wait_for_fb(uint32_t previous)
+{
+    for (int i = 0;; ++i) {
+        if (properties(&primary) <= primary.fb) return 0;
+        uint32_t current = primary.values[primary.fb];
+        if (current != previous || i == 10) return current;
+        usleep(100);
+    }
+}
+
 static int send_prime(void)
 {
     struct pollfd peer = {.fd = STDOUT_FILENO};
     if (poll(&peer, 1, 0) > 0) return 0;
-    // labwc 在 vblank 唤醒后才可能提交新主平面，静态桌面仍按刷新周期送帧。
-    for (int i = 0;; ++i) {
-        if (properties(&primary) <= primary.fb || !primary.values[primary.fb]) return 1;
-        if (primary.values[primary.fb] != primary.info.fb_id || i == 10) break;
-        usleep(100);
-    }
-    if (!get_fb(&primary, primary.values[primary.fb])) return 1;
+    uint32_t previous = primary.info.fb_id;
+    uint32_t id = wait_for_fb(previous);
+    // 软件光标和应用重绘可能连续提交两次，第二次还可能复用上一帧的缓冲区。
+    if (previous && id && id != previous) id = wait_for_fb(id);
+    if (!id || !get_fb(&primary, id)) return 1;
     struct drm_mode_fb_cmd2 *f = &primary.info;
     struct drm_gem_close release = {.handle = f->handles[0]};
     // 切换显示模式时，旧尺寸的帧不能交给当前编码通道。
