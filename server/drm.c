@@ -111,8 +111,13 @@ static int send_prime(void)
 {
     struct pollfd peer = {.fd = STDOUT_FILENO};
     if (poll(&peer, 1, 0) > 0) return 0;
-    if (properties(&primary) <= primary.fb || !primary.values[primary.fb] ||
-        !get_fb(&primary, primary.values[primary.fb])) return 1;
+    // labwc 在 vblank 唤醒后才可能提交新主平面，静态桌面仍按刷新周期送帧。
+    for (int i = 0;; ++i) {
+        if (properties(&primary) <= primary.fb || !primary.values[primary.fb]) return 1;
+        if (primary.values[primary.fb] != primary.info.fb_id || i == 10) break;
+        usleep(100);
+    }
+    if (!get_fb(&primary, primary.values[primary.fb])) return 1;
     struct drm_mode_fb_cmd2 *f = &primary.info;
     struct drm_gem_close release = {.handle = f->handles[0]};
     // 切换显示模式时，旧尺寸的帧不能交给当前编码通道。
@@ -130,6 +135,12 @@ static int send_prime(void)
         return -1;
     }
     ioctl(card, DRM_IOCTL_GEM_CLOSE, &release);
+    // FB_ID 已切换时，GPU 对新缓冲区的写入仍可能尚未完成。
+    struct pollfd ready = {.fd = prime.fd, .events = POLLIN};
+    if (poll(&ready, 1, 100) <= 0 || !(ready.revents & POLLIN)) {
+        close(prime.fd);
+        return 1;
+    }
     char byte = 0;
     struct iovec data = {&byte, 1};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
@@ -286,6 +297,15 @@ int main(int argc, char **argv)
     for (;;) {
         int result = prime ? send_prime() : send_raw(buf, bytes);
         if (result <= 0) return result < 0;
+        if (prime) {
+            // VKMS 的单个 CRTC 使用管线 0，按实际刷新节拍采集。
+            union drm_wait_vblank vblank = {
+                .request = {.type = _DRM_VBLANK_RELATIVE, .sequence = 1}
+            };
+            if (!ioctl(card, DRM_IOCTL_WAIT_VBLANK, &vblank)) continue;
+            // 切换终端时 CRTC 可能短暂关闭。
+            clock_gettime(CLOCK_MONOTONIC, &next);
+        }
         next.tv_nsec += 1000000000/fps;
         if (next.tv_nsec >= 1000000000) {
             ++next.tv_sec;
