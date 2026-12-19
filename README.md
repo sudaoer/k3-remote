@@ -45,13 +45,14 @@ ssh k3 'sudo systemctl stop k3-remote'
 ```ini
 WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3
 WLR_WL_DRM_DEVICE=/dev/dri/card1
+WLR_NO_HARDWARE_CURSORS=1
 ```
 
 登录界面单独在 `/etc/sddm.conf.d/zz-k3-remote.conf` 中配置。修改后保存工作并重启 SDDM，用户桌面配置在下次登录时生效。
 
 ```ini
 [General]
-GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3, WLR_WL_DRM_DEVICE=/dev/dri/card1
+GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3, WLR_WL_DRM_DEVICE=/dev/dri/card1, WLR_NO_HARDWARE_CURSORS=1
 ```
 
 模块仅适用于本机的 Bianbu 内核 `6.18.3-generic #1.0.11.4`。首次部署到相同版本或重新构建时，在项目根目录执行以下命令。
@@ -66,8 +67,9 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 ## 工作方式
 
-- 默认模式由独立的 `k3-drm` 进程通过 DRM GETFB2 读取 VKMS 主平面并叠加光标。优先使用 MAP_DUMB，映射失败时通过 PRIME 导出 DMA-BUF 并同步 CPU 读取。仅该读取进程由 systemd 授予 CAP_SYS_ADMIN。图形会话通过 wlr-randr 设置显示模式和获取鼠标映射，TTY 采集不依赖 Wayland。
-- FFmpeg 将画面转换为 NV12，通过 h264_stcodec 调用 VPU 编码，目标码率为 5 Mbit/s。
+- 图形会话通过 wlr-randr 设置显示模式和获取鼠标映射。`WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面，远端画面才能包含光标。
+- `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。
+- 切至 TTY 时保持网络连接，切换到 MAP_DUMB 读取和等比缩放路径，由 FFmpeg 转为 NV12 并使用 h264_stcodec 编码。返回图形会话后恢复零拷贝。两条路径均输出 H.264，目标码率为 5 Mbit/s。
 - systemd 打开两个 /dev/uinput 文件描述符，交给普通用户运行的板端程序。K3 Remote Keyboard 和 K3 Remote Mouse 通过 Linux 输入子系统进入当前座席。键盘按物理键位映射，鼠标按桌面布局进行绝对定位。物理键鼠和远端共享焦点和指针。
 - 可选的 labwc 模式使用 VirtualOutputAdd 和 VirtualOutputRemove 创建和移除 K3-REMOTE，通过 wf-recorder 采集。增删时临时加载 F24 或 F23 快捷键，通过 wtype 触发后恢复原 rc.xml。
 
@@ -82,4 +84,4 @@ ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends w
 .\run.ps1 -Test
 ```
 
-构建脚本在本地编译 Windows 客户端，在 Docker 中使用 riscv64-linux-gnu-gcc 交叉编译板端程序，并将程序和会话脚本上传到板端 ~/k3-remote/。测试模式解码首帧后退出。查看板端日志可运行 `ssh k3 'sudo journalctl -u k3-remote -n 80'`。
+构建脚本在本地编译 Windows 客户端，在 Docker 中下载并校验 Bianbu 的 MPP 1.0.1 包，使用 riscv64-linux-gnu-gcc 交叉编译板端程序，并将程序和会话脚本上传到板端 ~/k3-remote/。板端需要对应的 MPP 运行库。测试模式解码首帧后退出。查看板端日志可运行 `ssh k3 'sudo journalctl -u k3-remote -n 80'`。
