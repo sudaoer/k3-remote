@@ -91,7 +91,9 @@ int main(int argc, char **argv)
     int fps = atoi(argv[2]);
     if (fps != 30 && fps != 60) return 1;
     signal(SIGPIPE, SIG_IGN);
-    unsigned mbps = height == 720 ? (fps == 30 ? 8 : 12) : (fps == 30 ? 15 : 20);
+    unsigned mbps = 5;
+    if (width == 1280 && height == 720) mbps = fps == 30 ? 8 : 12;
+    if (width == 1920 && height == 1080) mbps = fps == 30 ? 15 : 20;
     VencRcAttr rc = {
         .enRcMode = VENC_RC_MODE_CVBR,
         .u32BitRate = mbps * 1000000,

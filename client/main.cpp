@@ -20,7 +20,11 @@ extern "C" {
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
 static int width, height;
-static std::vector<Byte> pixels;
+struct Frame {
+    int w{}, h{};
+    std::vector<Byte> pixels;
+};
+static Frame current;
 static std::mutex frameLock;
 static bool keys[256], buttons[4];
 static HWND captured;
@@ -90,7 +94,7 @@ struct Decoder {
         return avcodec_open2(context, codec, nullptr) == 0;
     }
 
-    bool readFrame(std::vector<Byte>& frame) {
+    bool readFrame(Frame& frame) {
         for (;;) {
             int result = avcodec_receive_frame(context, decoded);
             if (result == 0) break;
@@ -106,14 +110,18 @@ struct Decoder {
             av_packet_unref(packet);
             if (result < 0) return false;
         }
-        scale = sws_getCachedContext(scale, decoded->width, decoded->height,
-            static_cast<AVPixelFormat>(decoded->format), width, height, AV_PIX_FMT_BGRA,
+        frame.w = decoded->width;
+        frame.h = decoded->height;
+        if (frame.w <= 0 || frame.h <= 0 || frame.w > 8192 || frame.h > 8192) return false;
+        scale = sws_getCachedContext(scale, frame.w, frame.h,
+            static_cast<AVPixelFormat>(decoded->format), frame.w, frame.h, AV_PIX_FMT_BGRA,
             SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
         if (!scale) return false;
-        Byte *dest[] = {frame.data(), nullptr, nullptr, nullptr};
-        int stride[] = {width * 4, 0, 0, 0};
+        frame.pixels.resize(size_t(frame.w) * frame.h * 4);
+        Byte *dest[] = {frame.pixels.data(), nullptr, nullptr, nullptr};
+        int stride[] = {frame.w * 4, 0, 0, 0};
         return sws_scale(scale, decoded->data, decoded->linesize, 0, decoded->height,
-                         dest, stride) == height;
+                         dest, stride) == frame.h;
     }
 };
 
@@ -285,17 +293,26 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         auto dc = BeginPaint(window, &ps);
         RECT r;
         GetClientRect(window, &r);
-        BITMAPINFO info{};
-        auto &header = info.bmiHeader;
-        header.biSize = sizeof(header);
-        header.biWidth = width;
-        header.biHeight = -height;
-        header.biPlanes = 1;
-        header.biBitCount = 32;
         std::lock_guard guard(frameLock);
-        if (!pixels.empty())
-            StretchDIBits(dc, r.left, r.top, r.right-r.left, r.bottom-r.top,
-                          0, 0, width, height, pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+        if (!current.pixels.empty() && !IsRectEmpty(&r)) {
+            int w = r.right, h = r.bottom;
+            if (current.w * h > current.h * w) h = MulDiv(w, current.h, current.w);
+            else w = MulDiv(h, current.w, current.h);
+            int x = (r.right-w)/2, y = (r.bottom-h)/2;
+            BITMAPINFO info{};
+            auto &header = info.bmiHeader;
+            header.biSize = sizeof(header);
+            header.biWidth = current.w;
+            header.biHeight = -current.h;
+            header.biPlanes = 1;
+            header.biBitCount = 32;
+            StretchDIBits(dc, x, y, w, h, 0, 0, current.w, current.h,
+                          current.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+            if (w != r.right || h != r.bottom) {
+                ExcludeClipRect(dc, x, y, x+w, y+h);
+                FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            }
+        }
         EndPaint(window, &ps);
         return 0;
     }
@@ -364,7 +381,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(window, msg, wp, lp);
 }
 
-static int display(Decoder &decoder, size_t size, std::thread &reader) {
+static int display(Decoder &decoder, std::thread &reader) {
     SetProcessDPIAware();
     WNDCLASSW wc{};
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -393,14 +410,13 @@ static int display(Decoder &decoder, size_t size, std::thread &reader) {
     SetWindowPos(window, nullptr, work.left + (availableW-initial.cx)/2,
                  work.top + (availableH-initial.cy)/2, initial.cx, initial.cy, SWP_NOZORDER);
     ShowWindow(window, SW_SHOW);
-    reader = std::thread([window, size, &decoder] {
-        std::vector<Byte> frame(size);
+    reader = std::thread([window, &decoder] {
+        Frame frame;
         while (decoder.readFrame(frame)) {
             {
                 std::lock_guard guard(frameLock);
-                frame.swap(pixels);
+                std::swap(frame, current);
             }
-            frame.resize(size);
             InvalidateRect(window, nullptr, FALSE);
         }
         PostMessageW(window, streamEnd, 0, 0);
@@ -430,13 +446,12 @@ int wmain(int argc, wchar_t **argv) {
         return 1;
     }
     std::thread reader;
-    size_t size = size_t(width) * height * 4;
     int result;
     if (test) {
-        std::vector<Byte> frame(size);
+        Frame frame;
         result = decoder.readFrame(frame) ? 0 : 1;
-        if (!result) printf("已解码 %d x %d，%zu 字节。\n", width, height, size);
-    } else result = display(decoder, size, reader);
+        if (!result) printf("已解码 %d x %d，%zu 字节。\n", frame.w, frame.h, frame.pixels.size());
+    } else result = display(decoder, reader);
     shutdown(conn, SD_BOTH);
     if (reader.joinable()) reader.join();
     closesocket(conn);

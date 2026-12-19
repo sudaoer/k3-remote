@@ -4,39 +4,10 @@ import signal
 import socket
 import subprocess as sp
 import sys
-import threading
 import time
 
 resolution, fps = sys.argv[1:]
 stopping = False
-
-# tee 在同一管道中先写包含包长的 framecrc 行，再写对应的 H.264 包。
-packet_output = "[f=framecrc:flush_packets=1]pipe:3|[f=data:flush_packets=1]pipe:3"
-
-
-def forward_packets(stream):
-    with stream, socket.fromfd(1, socket.AF_INET, socket.SOCK_STREAM) as client:
-        for line in stream:
-            if line.startswith(b"#"):
-                continue
-            size = int(line.split(b",")[4])
-            packet = stream.read(size)
-            if len(packet) != size:
-                break
-            try:
-                client.sendall(size.to_bytes(4, "big") + packet)
-            except ConnectionError:
-                return
-
-
-def start_encoder(command, stdin=None, prime=False):
-    encoder = sp.Popen(command, stdin=stdin, stdout=None if prime else sp.PIPE)
-    sender = None
-    if encoder.stdout is not None:
-        sender = threading.Thread(target=forward_packets, args=(encoder.stdout,))
-        sender.start()
-    return encoder, sender
-
 
 def stop(*_):
     global stopping
@@ -79,6 +50,12 @@ def output(command, op):
                                stdin=script, timeout=6)
 
 
+def tty_size():
+    fb = next(f for f in Path("/sys/class/graphics").glob("fb[0-9]*")
+              if (f / "name").read_text().strip() == "vkmsdrmfb")
+    return (fb / "virtual_size").read_text().strip().replace(",", "x")
+
+
 def capture_drm():
     connector = next(Path("/sys/devices/faux/vkms/drm").glob("card*/card*-Virtual-1"))
     card = "/dev/dri/" + connector.parent.name
@@ -104,34 +81,22 @@ def capture_drm():
     while not stopping:
         previous = terminal.read_text()
         configure()
-        prime = active is not None
-        # 图形会话传 DMA-BUF 描述符，TTY 通过管道传原始像素。
-        if prime:
-            source, sink = socket.socketpair(type=socket.SOCK_SEQPACKET)
-            sink.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-            command = ["./k3-venc", resolution, fps]
-        else:
-            read_fd, write_fd = os.pipe()
-            source, sink = os.fdopen(read_fd, "rb"), os.fdopen(write_fd, "wb")
-            command = [
-                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
-                "-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", resolution,
-                "-framerate", fps, "-i", "pipe:0", "-pix_fmt", "nv12",
-                "-c:v", "h264_stcodec", "-b:v", "5M", "-g", fps,
-                "-bf", "0", "-map", "0:v", "-f", "tee", packet_output
-            ]
+        graphical = active is not None
+        size = resolution if graphical else tty_size()
+        source, sink = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        sink.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         # 仅 DRM 读取进程需要 GETFB2 权限。
         with source, sink:
             reader = sp.Popen([
                 "sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                 "-p", f"User={os.getuid()}", "-p", "SupplementaryGroups=video",
                 "-p", "AmbientCapabilities=CAP_SYS_ADMIN", "-p", "CapabilityBoundingSet=CAP_SYS_ADMIN",
-                "-p", "NoNewPrivileges=yes", str(Path.cwd() / "k3-drm"), card, resolution, fps,
-                *(["--prime"] if prime else [])
+                "-p", "NoNewPrivileges=yes", str(Path.cwd() / "k3-drm"), card, size, fps,
+                *([] if graphical else ["--tty"])
             ], stdin=sp.DEVNULL, stdout=sink)
             sink.close()
-            encoder, sender = start_encoder(["sh", "-c", 'exec "$@" 3>&1 1>&2', "sh", *command],
-                                            stdin=source, prime=prime)
+            encoder = sp.Popen(["sh", "-c", 'exec "$@" 3>&1 1>&2', "sh", "./k3-venc", size, fps],
+                               stdin=source)
             try:
                 refresh = time.monotonic() + 2
                 while not stopping:
@@ -143,22 +108,17 @@ def capture_drm():
                         return
                     if time.monotonic() >= refresh:
                         configure()
-                        if (active is not None) != prime:
+                        if (active is not None) != graphical:
                             break
                         refresh = time.monotonic() + 2
             finally:
-                if prime:
-                    source.shutdown(socket.SHUT_RD)
-                else:
-                    encoder.terminate()
+                source.shutdown(socket.SHUT_RD)
                 source.close()
                 try:
                     encoder.wait(timeout=2)
                 except sp.TimeoutExpired:
                     encoder.kill()
                     encoder.wait()
-                if sender is not None:
-                    sender.join()
                 reader.wait(timeout=4)
 
 

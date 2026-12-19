@@ -41,7 +41,7 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 按 **Ctrl+Alt** 释放键鼠，右键单击窗口标题栏，选择 **切换虚拟终端 → TTY 3**。点击画面后即可使用键盘操作。用同一菜单切回图形界面，SDDM 通常位于 TTY 1，已登录的桌面可能在 TTY 2。可以通过 SSH 运行 `loginctl list-sessions` 查看实际分配。切换会影响板端当前活动终端。
 
-可以在 TTY 已激活时直接连接。TTY 采用内核 fbcon 的分辨率，画面按原比例居中放入视频帧。不同宽高比下会有留边。引导程序和固件界面不可见。
+可以在 TTY 已激活时直接连接。板端按内核 fbcon 的原始分辨率编码 TTY 画面。Windows 客户端保持窗口大小，按比例缩放并居中显示，宽高比不同时填充黑边。引导程序和固件界面不可见。
 
 ## VKMS 内核虚拟显示器
 
@@ -80,12 +80,12 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 - 图形会话通过 wlr-randr 设置显示模式和获取鼠标映射。`WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面，远端画面才能包含光标。
 - `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。
-- 切至 TTY 时保持网络连接，切换到 MAP_DUMB 读取和等比缩放路径，由 FFmpeg 转为 NV12 并使用 h264_stcodec 编码。返回图形会话后恢复零拷贝。TTY 的目标码率为 5 Mbps。
+- 图形会话与 TTY 共用 DMA-BUF 零拷贝路径。切换终端时保持网络连接，按新尺寸重建编码通道。握手尺寸用于窗口和桌面输入映射，客户端按解码帧的实际尺寸绘制。板上 TTY 为 1024×768，目标码率为 5 Mbps。
 - systemd 打开两个 /dev/uinput 文件描述符，交给普通用户运行的板端程序。K3 Remote Keyboard 和 K3 Remote Mouse 通过 Linux 输入子系统进入当前座席。键盘按物理键位映射，鼠标按桌面布局进行绝对定位。物理键鼠和远端共享焦点和指针。
 
 ## 构建与部署
 
-Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和支持 7z 的 tar.exe。客户端构建脚本首次运行时下载并校验 FFmpeg 9.1 共享开发包，将运行所需的 DLL 复制到 `K3Remote.exe` 同目录。板端需要 Bianbu 自带的 labwc、Python 3、支持 h264_stcodec 的 FFmpeg 和 MPP。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
+Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和支持 7z 的 tar.exe。客户端构建脚本首次运行时下载并校验 FFmpeg 9.1 共享开发包，将运行所需的 DLL 复制到 `K3Remote.exe` 同目录。板端需要 Bianbu 自带的 labwc、Python 3 和 MPP。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
 
 ```powershell
 ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wlr-randr'
