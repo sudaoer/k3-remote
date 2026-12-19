@@ -12,5 +12,5 @@ FROM scratch
 COPY --from=build /k3-remote /
 COPY --from=build /k3-drm /
 COPY --from=build /k3-venc /
-COPY server/output.py server/capture.py /
+COPY server/output.py server/capture.py server/audio.py /
 

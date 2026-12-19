@@ -15,7 +15,7 @@ if (!(Test-Path "$ffmpeg/include/libavcodec/avcodec.h")) {
 }
 clang++ -std=c++20 -Wall -Wextra -O2 -static -municode "$PSScriptRoot/main.cpp" `
     "-I$ffmpeg/include" "-L$ffmpeg/lib" -lavcodec -lavutil -lswscale `
-    -lws2_32 -lgdi32 -luser32 -o "$PSScriptRoot/K3Remote.exe"
+    -lws2_32 -lgdi32 -luser32 -lole32 -o "$PSScriptRoot/K3Remote.exe"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 foreach ($dll in 'avcodec-63', 'avutil-61', 'swresample-7', 'swscale-10') {
     Copy-Item "$ffmpeg/bin/$dll.dll" $PSScriptRoot -Force

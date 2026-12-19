@@ -2,6 +2,7 @@
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
 #include <errno.h>
+#include <endian.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
@@ -120,8 +121,10 @@ static int send_prime(int tty)
         close(prime.fd);
         return 1;
     }
-    char byte = 0;
-    struct iovec data = {&byte, 1};
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t timestamp = htobe64(now.tv_sec * 1000000ULL + now.tv_nsec / 1000);
+    struct iovec data = {&timestamp, sizeof timestamp};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
     struct msghdr msg = {
         .msg_iov = &data, .msg_iovlen = 1,
@@ -136,7 +139,7 @@ static int send_prime(int tty)
     do {
         n = sendmsg(STDOUT_FILENO, &msg, MSG_NOSIGNAL);
     } while (n < 0 && errno == EINTR);
-    int result = n == 1 ? 1 : errno == EPIPE || errno == ECONNRESET ? 0 : -1;
+    int result = n == sizeof timestamp ? 1 : errno == EPIPE || errno == ECONNRESET ? 0 : -1;
     if (result < 0) perror("sendmsg");
     close(prime.fd);
     return result;

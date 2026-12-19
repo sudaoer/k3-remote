@@ -6,6 +6,8 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <mutex>
 #include <numeric>
@@ -21,10 +23,20 @@ extern "C" {
 
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
+static SOCKET sound = INVALID_SOCKET;
+static std::atomic<int64_t> offsetUs;
+static int64_t videoDelayUs = 45000, audioDelayUs = 45000;
+
+static int64_t nowUs() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 static int width, height;
 static Video video;
 struct Frame {
     std::shared_ptr<AVFrame> gpu;
+    int64_t pts{};
     int w{}, h{};
     std::vector<Byte> pixels;
 };
@@ -38,10 +50,10 @@ static constexpr UINT streamEnd = WM_APP + 1;
 static constexpr UINT capturedKey = WM_APP + 2;
 static constexpr UINT ttyBase = 0x1000;
 
-static bool receiveAll(void *buffer, int size) {
+static bool receiveAll(SOCKET socket, void *buffer, int size) {
     auto data = static_cast<char *>(buffer);
     while (size > 0) {
-        int n = recv(conn, data, size, 0);
+        int n = recv(socket, data, size, 0);
         if (n <= 0) return false;
         data += n;
         size -= n;
@@ -49,7 +61,9 @@ static bool receiveAll(void *buffer, int size) {
     return true;
 }
 
-static bool connectTo(const wchar_t *host, const wchar_t *port) {
+#include "audio.h"
+
+static bool connectTo(SOCKET &conn, const wchar_t *host, const wchar_t *port) {
     ADDRINFOW hints{}, *list;
     hints.ai_socktype = SOCK_STREAM;
     if (GetAddrInfoW(host, port, &hints, &list)) return false;
@@ -65,14 +79,28 @@ static bool connectTo(const wchar_t *host, const wchar_t *port) {
     FreeAddrInfoW(list);
     if (conn == INVALID_SOCKET) return false;
     int timeout = 10000, enabled = 1;
-    setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
     setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
     setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, (char*)&enabled, sizeof(enabled));
-    Byte hdr[8];
-    if (!receiveAll(hdr, sizeof hdr)) return false;
+    return true;
+}
+
+static bool handshake() {
+    int timeout = 10000;
+    setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+    uint64_t stamp;
+    Byte hdr[9];
+    if (!receiveAll(conn, hdr, sizeof hdr) || !receiveAll(conn, &stamp, sizeof stamp)) return false;
+    offsetUs = nowUs() - int64_t(_byteswap_uint64(stamp));
     width = hdr[4] * 256 + hdr[5];
     height = hdr[6] * 256 + hdr[7];
-    return !memcmp(hdr, "K3R2", 4) && width && height && width <= 8192 && height <= 8192;
+    int fps = hdr[8];
+    // 30 Hz 下 VKMS 画面到达采集点较晚，按实测提前一帧提交画面，音频再留半帧。
+    if (fps == 30) {
+        videoDelayUs -= 1000000 / fps;
+        audioDelayUs += 500000 / fps;
+    }
+    return !memcmp(hdr, "K3R3", 4) && (fps == 30 || fps == 60) &&
+           width && height && width <= 8192 && height <= 8192;
 }
 
 struct Decoder {
@@ -106,15 +134,18 @@ struct Decoder {
             if (result != AVERROR(EAGAIN)) return false;
 
             uint32_t length;
-            if (!receiveAll(&length, sizeof length)) return false;
+            uint64_t stamp;
+            if (!receiveAll(conn, &stamp, sizeof stamp) || !receiveAll(conn, &length, sizeof length)) return false;
             length = ntohl(length);
             if (!length || length > 16 * 1024 * 1024 || av_new_packet(packet, length) < 0)
                 return false;
-            if (!receiveAll(packet->data, packet->size)) return false;
+            packet->pts = _byteswap_uint64(stamp);
+            if (!receiveAll(conn, packet->data, packet->size)) return false;
             result = avcodec_send_packet(context, packet);
             av_packet_unref(packet);
             if (result < 0) return false;
         }
+        frame.pts = decoded->pts;
         frame.w = decoded->width;
         frame.h = decoded->height;
         if (frame.w <= 0 || frame.h <= 0 || frame.w > 8192 || frame.h > 8192) return false;
@@ -430,6 +461,9 @@ static int display(Decoder &decoder, std::thread &reader) {
     reader = std::thread([window, &decoder] {
         Frame frame;
         while (decoder.readFrame(frame)) {
+            auto wait = frame.pts + offsetUs.load() + videoDelayUs - nowUs();
+            if (wait > 0 && wait <= 100000)
+                std::this_thread::sleep_for(std::chrono::microseconds(wait));
             {
                 std::lock_guard guard(frameLock);
                 std::swap(frame, current);
@@ -453,7 +487,9 @@ int wmain(int argc, wchar_t **argv) {
         return 1;
     }
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2,2), &wsa) || !connectTo(argv[1], argc == 3 ? argv[2] : L"5733")) {
+    auto port = argc == 3 ? argv[2] : L"5733";
+    if (WSAStartup(MAKEWORD(2,2), &wsa) || !connectTo(conn, argv[1], port) ||
+        !connectTo(sound, argv[1], port) || !handshake()) {
         fprintf(stderr, "连接失败或服务端协议不匹配。\n");
         return 1;
     }
@@ -462,13 +498,19 @@ int wmain(int argc, wchar_t **argv) {
         fprintf(stderr, "无法初始化 H.264 解码器。\n");
         return 1;
     }
-    std::thread reader;
+    std::thread reader, audio;
     int result;
     if (test) {
         Frame frame;
         result = decoder.readFrame(frame) ? 0 : 1;
         if (!result) printf("已解码 %d x %d，%zu 字节。\n", frame.w, frame.h, frame.pixels.size());
-    } else result = display(decoder, reader);
+    } else {
+        audio = std::thread(playAudio, sound, std::ref(offsetUs));
+        result = display(decoder, reader);
+    }
+    shutdown(sound, SD_BOTH);
+    if (audio.joinable()) audio.join();
+    closesocket(sound);
     shutdown(conn, SD_BOTH);
     if (reader.joinable()) reader.join();
     closesocket(conn);

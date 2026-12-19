@@ -11,10 +11,9 @@
 #include <sys/vb_api.h>
 #include <venc/venc_api.h>
 
-static int receive_frame(void)
+static int receive_frame(uint64_t *timestamp)
 {
-    char byte;
-    struct iovec data = {&byte, 1};
+    struct iovec data = {timestamp, sizeof *timestamp};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
     struct msghdr msg = {
         .msg_iov = &data, .msg_iovlen = 1,
@@ -30,7 +29,7 @@ static int receive_frame(void)
         return -2;
     }
     struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-    if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+    if (n != sizeof *timestamp || !c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
         c->cmsg_len != CMSG_LEN(sizeof(int)) || (msg.msg_flags & MSG_CTRUNC)) {
         fprintf(stderr, "未收到有效的 DMA-BUF 描述符\n");
         return -2;
@@ -63,7 +62,8 @@ static int encode(int width, int height, int fps)
     frame.stVFrame.u32PlaneStride[0] = width * 4;
     frame.stVFrame.u32PlaneSize[0] = frame.stVFrame.u32PlaneSizeValid[0] = width * height * 4;
     for (uint64_t i = 0;; ++i) {
-        int fd = receive_frame();
+        uint64_t timestamp;
+        int fd = receive_frame(&timestamp);
         if (fd < 0) return fd == -1 ? 0 : -1;
         frame.u32Idx = i;
         frame.stVFrame.u64PTS = i * 1000000 / fps;
@@ -76,7 +76,8 @@ static int encode(int width, int height, int fps)
         ret = VENC_GetStream(0, &packet, 2000);
         if (ret) return ret;
         uint32_t length = htonl(packet.u32Size);
-        int sent = send_all((const uint8_t *)&length, sizeof length, MSG_MORE) &&
+        int sent = send_all((const uint8_t *)&timestamp, sizeof timestamp, MSG_MORE) &&
+                   send_all((const uint8_t *)&length, sizeof length, MSG_MORE) &&
                    send_all(packet.pu8Addr, packet.u32Size, 0);
         ret = VENC_ReleaseStream(0, &packet);
         if (ret || !sent) return ret;

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "input.h"
 
@@ -23,22 +24,27 @@ static void stop(int sig)
     stopping = 1;
 }
 
-static void stream(int fd, int layout)
+static void stream(int fd, int layout, int audio)
 {
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1 ||
-        dup2(fd, STDOUT_FILENO) < 0 || dup2(layout, 3) < 0)
+        dup2(fd, STDOUT_FILENO) < 0 || dup2(layout, 3) < 0 || dup2(audio, 4) < 0)
         _exit(1);
     execlp("python3", "python3", "capture.py", resolution, fps, (char *)NULL);
     perror("capture.py");
     _exit(1);
 }
 
-static void session(int fd)
+static void session(int fd, int audio)
 {
-    const unsigned char header[] = {'K','3','R','2', width >> 8, width & 255,
-                                   height >> 8, height & 255};
+    unsigned char header[17] = {'K','3','R','3', width >> 8, width & 255,
+                                height >> 8, height & 255, atoi(fps)};
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(audio, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t timestamp = htobe64(now.tv_sec * 1000000ULL + now.tv_nsec / 1000);
+    memcpy(header + 9, &timestamp, sizeof timestamp);
     if (send(fd, header, sizeof header, MSG_NOSIGNAL) != sizeof header)
         return;
     int layout[2];
@@ -46,7 +52,7 @@ static void session(int fd)
         return;
     pid_t encoder = fork();
     if (!encoder)
-        stream(fd, layout[1]);
+        stream(fd, layout[1], audio);
     close(layout[1]);
     if (encoder < 0) {
         close(layout[0]);
@@ -87,6 +93,7 @@ static void session(int fd)
     }
     input_release();
     shutdown(fd, SHUT_RDWR);
+    shutdown(audio, SHUT_RDWR);
     if (waitpid(encoder, NULL, WNOHANG) == 0) {
         kill(encoder, SIGTERM);
         while (waitpid(encoder, NULL, 0) < 0 && errno == EINTR) {}
@@ -125,14 +132,24 @@ int main(int argc, char **argv)
         return 1;
     }
     while (!stopping) {
-        int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        struct sockaddr_in peer, other;
+        socklen_t size = sizeof peer;
+        int fd = accept4(listener, (struct sockaddr *)&peer, &size, SOCK_CLOEXEC);
         if (fd < 0) {
             if (errno == EINTR)
                 continue;
             perror("accept");
             return 1;
         }
-        session(fd);
+        struct pollfd pending = { .fd = listener, .events = POLLIN };
+        if (poll(&pending, 1, 3000) > 0) {
+            int audio = accept4(listener, (struct sockaddr *)&other, &size, SOCK_CLOEXEC);
+            if (audio >= 0) {
+                if (peer.sin_addr.s_addr == other.sin_addr.s_addr)
+                    session(fd, audio);
+                close(audio);
+            }
+        }
         close(fd);
     }
     input_close();

@@ -35,7 +35,13 @@ VKMS 图形桌面使用 H.264 受限可变码率（CVBR），根据启动参数�
 ssh k3 'sudo systemctl stop k3-remote'
 ```
 
-**仅在可信局域网使用。** SSH 负责部署和启停。视频与键鼠共用板端局域网地址的 TCP 5733 端口，单客户端，无认证、无加密。能连接此端口的设备可能控制真实桌面，网络上的明文输入可能包含登录密码。不要将端口映射到公网。
+**仅在可信局域网使用。** SSH 负责部署和启停。视频、键鼠与音频共用板端局域网地址的 TCP 5733 端口，单客户端，无认证、无加密。能连接此端口的设备可能控制真实桌面，网络上的明文输入可能包含登录密码。不要将端口映射到公网。
+
+## 声音
+
+连接后，板端在 SSH 用户的 PipeWire 会话中创建虚拟声卡 `k3_remote`，将它设为默认输出，迁移已有播放流并静音其他输出。声音通过 Windows 默认播放设备输出。断开时恢复原来的默认输出、已有播放流的去向和静音状态，卸载虚拟声卡。未启动用户音频服务时只有画面。直接独占 ALSA 硬件、绕过 PipeWire 的程序不受此路由控制。
+
+音频为 48 kHz、16 位小端双声道 PCM，每包 5 ms，净带宽 1.536 Mbps。客户端以板端单调时钟为基准，将音画播放目标设在采集后 45 ms。30 Hz 下板端桌面显示延迟较高，按实测将视频提交目标提前一帧、音频播放目标推迟半帧。音频根据 WASAPI 已排队的样本数补静音或丢弃过期包。同步缓冲会增加画面响应时间。
 
 ## 切换 Linux 虚拟终端
 
@@ -76,8 +82,10 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 ## 工作方式
 
-视频协议为 `K3R2`，客户端和板端需一起更新。8 字节握手头包含协议标识和宽、高（各 16 位大端整数）。随后每个 H.264 访问单元前有 32 位大端字节长度，客户端收齐后直接提交给 libavcodec。GPU 呈现使用双缓冲 Flip Discard 交换链，最大排队帧数为 1。队列满时跳过本次呈现，下一次重绘选取最新解码帧。
+串流协议为 `K3R3`，客户端和板端需一起更新。客户端向同一端口依次建立两条 TCP 连接。第一条承载视频与键鼠，第二条承载音频。时间戳均为板端单调时钟微秒数，协议整数均为大端。
 
+- 第一条连接的 17 字节握手头包含协议标识、宽高（各 16 位）、帧率（8 位）和 64 位握手时间戳。随后每个 H.264 访问单元前有 64 位采集时间戳和 32 位字节长度，客户端收齐后直接提交给 libavcodec。GPU 呈现使用双缓冲 Flip Discard 交换链，最大排队帧数为 1。队列满时跳过本次呈现，下一次重绘选取最新解码帧。
+- 第二条连接每包包含 64 位首样本时间戳估值、64 位发送时间戳和 960 字节 PCM。客户端每秒用传输延迟最小的包校正两端时钟偏移。
 - 图形会话通过 wlr-randr 设置显示模式和获取鼠标映射。`WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面，远端画面才能包含光标。
 - `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。
 - 图形会话与 TTY 共用 DMA-BUF 零拷贝路径。切换终端时保持网络连接，按新尺寸重建编码通道。握手尺寸用于窗口和桌面输入映射，客户端按解码帧的实际尺寸绘制。板上 TTY 为 1024×768，目标码率为 5 Mbps。
@@ -85,10 +93,10 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 ## 构建与部署
 
-Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和支持 7z 的 tar.exe。客户端构建脚本首次运行时下载并校验 FFmpeg 9.1 共享开发包，将运行所需的 DLL 复制到 `K3Remote.exe` 同目录。板端需要 Bianbu 自带的 labwc、Python 3 和 MPP。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
+Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和支持 7z 的 tar.exe。客户端构建脚本首次运行时下载并校验 FFmpeg 9.1 共享开发包，将运行所需的 DLL 复制到 `K3Remote.exe` 同目录。板端需要 Bianbu 自带的 labwc、Python 3、MPP、WirePlumber、PipeWire 工具及其 PulseAudio 兼容服务、 `pulseaudio-utils`。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
 
 ```powershell
-ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wlr-randr'
+ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wlr-randr pulseaudio-utils'
 .\build.ps1
 .\kernel\build.ps1
 .\run.ps1 -Test

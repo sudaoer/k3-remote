@@ -5,6 +5,9 @@ import socket
 import subprocess as sp
 import sys
 import time
+import threading
+
+from audio import stream_audio
 
 resolution, fps = sys.argv[1:]
 stopping = False
@@ -123,4 +126,12 @@ def capture_drm():
 
 
 signal.signal(signal.SIGTERM, stop)
-capture_drm()
+os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+done = threading.Event()
+audio = threading.Thread(target=stream_audio, args=(socket.socket(fileno=4), done))
+audio.start()
+try:
+    capture_drm()
+finally:
+    done.set()
+    audio.join()
