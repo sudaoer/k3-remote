@@ -42,25 +42,15 @@ public:
             SUCCEEDED(client->GetService(IID_PPV_ARGS(&render)));
     }
 
-    bool play(SOCKET socket, std::atomic<int64_t>& offsetUs) {
+    bool play(SOCKET socket, const std::atomic<int64_t>& offsetUs) {
         struct Packet {
             uint64_t timestamp;
             uint64_t sent;
             BYTE pcm[frames * 4];
         } packet;
         static_assert(sizeof packet == 976);
-        int64_t minimum = INT64_MAX, start = nowUs();
         while (receiveAll(socket, &packet, sizeof packet)) {
             const int64_t pts = _byteswap_uint64(packet.timestamp);
-            // 每秒使用网络排队最少的包估算两端单调时钟之差。
-            auto arrival = nowUs();
-            minimum = std::min(minimum, arrival - int64_t(_byteswap_uint64(packet.sent)));
-            if (arrival - start >= 1000000) {
-                auto delta = minimum - offsetUs.load();
-                offsetUs += std::clamp<int64_t>(delta, -1000, 1000);
-                minimum = INT64_MAX;
-                start = arrival;
-            }
             UINT32 queued;
             if (FAILED(client->GetCurrentPadding(&queued))) return false;
             while (capacity - queued < frames) {
@@ -90,7 +80,7 @@ public:
     }
 };
 
-static void playAudio(SOCKET socket, std::atomic<int64_t>& offsetUs) {
+static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
         fprintf(stderr, "音频线程 COM 初始化失败\n");

@@ -115,7 +115,7 @@ public:
         return {av_frame_clone(frame), [](AVFrame *p) { av_frame_free(&p); }};
     }
 
-    bool present(HWND window, const AVFrame *frame, RECT target, RECT client) {
+    bool present(HWND window, const AVFrame *frame, RECT target, RECT client, bool &presented) {
         int width = client.right, height = client.bottom;
         bool changed = srcW != frame->width || srcH != frame->height ||
                        dstW != width || dstH != height;
@@ -169,6 +169,8 @@ public:
         stream.pInputSurface = input.Get();
         if (FAILED(vc->VideoProcessorBlt(processor.Get(), output.Get(), 0, 1, &stream)))
             return false;
-        return SUCCEEDED(chain->Present(0, 0));
+        HRESULT result = chain->Present(0, 0);
+        presented = result == S_OK;
+        return SUCCEEDED(result);
     }
 };

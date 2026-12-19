@@ -24,14 +24,31 @@ extern "C" {
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
 static SOCKET sound = INVALID_SOCKET;
-static std::atomic<int64_t> offsetUs;
-static int64_t videoDelayUs = 45000, audioDelayUs = 45000;
+static int64_t audioDelayUs;
 
 static int64_t nowUs() {
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+struct VideoClock {
+    std::atomic<int64_t> offsetUs{};
+    int64_t lastPts{};
+
+    void update(int64_t pts) {
+        if (pts <= lastPts) return;
+        // 只用新提交的画面校时，平滑单帧抖动，长时间停绘后重新对齐。
+        auto offset = nowUs() - pts;
+        if (lastPts && pts - lastPts < 500000) {
+            auto previous = offsetUs.load();
+            offset = previous + std::clamp<int64_t>((offset - previous) / 8, -2000, 2000);
+        }
+        lastPts = pts;
+        offsetUs.store(offset);
+    }
+};
+
+static VideoClock videoClock;
 static int width, height;
 static Video video;
 struct Frame {
@@ -90,15 +107,12 @@ static bool handshake() {
     uint64_t stamp;
     Byte hdr[9];
     if (!receiveAll(conn, hdr, sizeof hdr) || !receiveAll(conn, &stamp, sizeof stamp)) return false;
-    offsetUs = nowUs() - int64_t(_byteswap_uint64(stamp));
+    videoClock.offsetUs = nowUs() - int64_t(_byteswap_uint64(stamp));
     width = hdr[4] * 256 + hdr[5];
     height = hdr[6] * 256 + hdr[7];
     int fps = hdr[8];
-    // 30 Hz 下 VKMS 画面到达采集点较晚，按实测提前一帧提交画面，音频再留半帧。
-    if (fps == 30) {
-        videoDelayUs -= 1000000 / fps;
-        audioDelayUs += 500000 / fps;
-    }
+    // 30 Hz 补偿 VKMS 采集前的画面延迟，60 Hz 给采集和声卡队列留出余量。
+    audioDelayUs = fps == 30 ? 50000 : 15000;
     return !memcmp(hdr, "K3R3", 4) && (fps == 30 || fps == 60) &&
            width && height && width <= 8192 && height <= 8192;
 }
@@ -335,6 +349,8 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         RECT r;
         GetClientRect(window, &r);
         std::unique_lock guard(frameLock);
+        const auto pts = current.pts;
+        bool presented = false;
         if ((current.gpu || !current.pixels.empty()) && !IsRectEmpty(&r)) {
             int w = r.right, h = r.bottom;
             if (current.w * h > current.h * w) h = MulDiv(w, current.h, current.w);
@@ -343,7 +359,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             if (current.gpu) {
                 auto frame = current.gpu;
                 guard.unlock();
-                if (!video.present(window, frame.get(), {x, y, x+w, y+h}, r))
+                if (!video.present(window, frame.get(), {x, y, x+w, y+h}, r, presented))
                     PostMessageW(window, streamEnd, 0, 0);
             } else {
                 BITMAPINFO info{};
@@ -353,8 +369,9 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 header.biHeight = -current.h;
                 header.biPlanes = 1;
                 header.biBitCount = 32;
-                StretchDIBits(dc, x, y, w, h, 0, 0, current.w, current.h,
+                int lines = StretchDIBits(dc, x, y, w, h, 0, 0, current.w, current.h,
                               current.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+                presented = lines > 0;
                 if (w != r.right || h != r.bottom) {
                     ExcludeClipRect(dc, x, y, x+w, y+h);
                     FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -362,6 +379,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         EndPaint(window, &ps);
+        if (presented) videoClock.update(pts);
         return 0;
     }
     case capturedKey:
@@ -461,9 +479,6 @@ static int display(Decoder &decoder, std::thread &reader) {
     reader = std::thread([window, &decoder] {
         Frame frame;
         while (decoder.readFrame(frame)) {
-            auto wait = frame.pts + offsetUs.load() + videoDelayUs - nowUs();
-            if (wait > 0 && wait <= 100000)
-                std::this_thread::sleep_for(std::chrono::microseconds(wait));
             {
                 std::lock_guard guard(frameLock);
                 std::swap(frame, current);
@@ -505,7 +520,7 @@ int wmain(int argc, wchar_t **argv) {
         result = decoder.readFrame(frame) ? 0 : 1;
         if (!result) printf("已解码 %d x %d，%zu 字节。\n", frame.w, frame.h, frame.pixels.size());
     } else {
-        audio = std::thread(playAudio, sound, std::ref(offsetUs));
+        audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs));
         result = display(decoder, reader);
     }
     shutdown(sound, SD_BOTH);
