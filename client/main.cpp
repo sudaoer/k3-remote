@@ -46,7 +46,9 @@ static bool connectTo(const wchar_t *host, const wchar_t *port) {
     hints.ai_socktype = SOCK_STREAM;
     if (GetAddrInfoW(host, port, &hints, &list)) return false;
     for (auto p = list; p; p = p->ai_next) {
-        conn = WSASocketW(p->ai_family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+        // 允许视频线程阻塞接收时，窗口线程仍能发送输入。
+        conn = WSASocketW(p->ai_family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                          WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED);
         if (conn == INVALID_SOCKET) continue;
         if (!connect(conn, p->ai_addr, int(p->ai_addrlen))) break;
         closesocket(conn);
