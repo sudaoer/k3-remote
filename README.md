@@ -20,6 +20,15 @@
 
 窗口内容区默认使用远程分辨率，屏幕工作区放不下时等比例缩小。拖动边框或四角调整大小时，窗口内容区保持远程画面的宽高比。点击画面后，客户端捕获键鼠并将指针限制在画面内。按 **Ctrl+Alt** 释放键鼠，连接保持打开。切换到其他窗口也会释放键鼠，再次点击画面即可继续控制。
 
+VKMS 图形桌面使用 H.264 受限可变码率（CVBR），根据启动参数自动选择目标码率和上限。
+
+| 分辨率 | 帧率 | 目标码率 | 码率上限 |
+|---|---:|---:|---:|
+| 1280×720 | 30 | 8 Mbps | 16 Mbps |
+| 1280×720 | 60 | 12 Mbps | 24 Mbps |
+| 1920×1080 | 30 | 15 Mbps | 30 Mbps |
+| 1920×1080 | 60 | 20 Mbps | 40 Mbps |
+
 默认模式直接采集 VKMS 显示器 `Virtual-1`。未登录时显示 SDDM 登录界面。已登录时，虚拟屏扩展当前桌面，可以在屏幕之间移动窗口。关闭客户端后，输入设备和串流服务停止，虚拟屏保持启用。若脚本被强制结束或网络中断，可在恢复连接后手动停止服务。
 
 ```powershell
@@ -71,7 +80,7 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 - 图形会话通过 wlr-randr 设置显示模式和获取鼠标映射。`WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面，远端画面才能包含光标。
 - `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。
-- 切至 TTY 时保持网络连接，切换到 MAP_DUMB 读取和等比缩放路径，由 FFmpeg 转为 NV12 并使用 h264_stcodec 编码。返回图形会话后恢复零拷贝。两条路径均输出 H.264，目标码率为 5 Mbit/s。
+- 切至 TTY 时保持网络连接，切换到 MAP_DUMB 读取和等比缩放路径，由 FFmpeg 转为 NV12 并使用 h264_stcodec 编码。返回图形会话后恢复零拷贝。TTY 和可选的 labwc 虚拟输出模式仍向编码器传入 5 Mbps 的目标码率。
 - systemd 打开两个 /dev/uinput 文件描述符，交给普通用户运行的板端程序。K3 Remote Keyboard 和 K3 Remote Mouse 通过 Linux 输入子系统进入当前座席。键盘按物理键位映射，鼠标按桌面布局进行绝对定位。物理键鼠和远端共享焦点和指针。
 - 可选的 labwc 模式使用 VirtualOutputAdd 和 VirtualOutputRemove 创建和移除 K3-REMOTE，通过 wf-recorder 采集。增删时临时加载 F24 或 F23 快捷键，通过 wtype 触发后恢复原 rc.xml。
 

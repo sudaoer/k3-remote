@@ -91,11 +91,17 @@ int main(int argc, char **argv)
     int fps = atoi(argv[2]);
     if (fps != 30 && fps != 60) return 1;
     signal(SIGPIPE, SIG_IGN);
+    unsigned mbps = height == 720 ? (fps == 30 ? 8 : 12) : (fps == 30 ? 15 : 20);
+    VencRcAttr rc = {
+        .enRcMode = VENC_RC_MODE_CVBR,
+        .u32BitRate = mbps * 1000000,
+        .u32MaxBitRate = mbps * 2000000
+    };
     VencChnAttr attr = {
         .eCodecType = MPP_STREAM_CODEC_H264, .eInputPixelFormat = MPP_PIXEL_FORMAT_BGRA,
         .eFrameBufMode = VENC_FRAME_BUF_DMABUF_EXTERNAL,
         .u32Width = width, .u32Height = height, .u32Align = 16,
-        .u32FrameRate = fps, .u32Gop = fps, .u32Bitrate = 5000000, .eRcMode = VENC_RC_MODE_CBR
+        .u32FrameRate = fps, .u32Gop = fps, .u32Bitrate = rc.u32BitRate, .eRcMode = rc.enRcMode
     };
     int ret = SYS_Init();
     if (ret) goto end;
@@ -103,7 +109,8 @@ int main(int argc, char **argv)
     if ((ret = VENC_Init())) goto vb;
     if ((ret = VENC_CreateChn(0, &attr))) goto venc;
     if ((ret = VENC_EnableChn(0))) goto channel;
-    ret = encode(width, height, fps);
+    ret = VENC_SetRateControl(0, &rc);
+    if (!ret) ret = encode(width, height, fps);
     VENC_DisableChn(0);
 channel:
     VENC_DestroyChn(0);
