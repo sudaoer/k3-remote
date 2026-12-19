@@ -1,3 +1,4 @@
 /client/K3Remote.exe
+/client/*.dll
 /kernel/cache/
 /out/

@@ -35,7 +35,7 @@ static void stream(int fd, int layout)
 
 static void session(int fd)
 {
-    const unsigned char header[] = {'K','3','R','1', width >> 8, width & 255,
+    const unsigned char header[] = {'K','3','R','2', width >> 8, width & 255,
                                    height >> 8, height & 255};
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);

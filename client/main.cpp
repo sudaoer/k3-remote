@@ -12,6 +12,11 @@
 #include <thread>
 #include <vector>
 
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+}
+
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
 static int width, height;
@@ -24,6 +29,17 @@ static int wheelDelta;
 static constexpr UINT streamEnd = WM_APP + 1;
 static constexpr UINT capturedKey = WM_APP + 2;
 static constexpr UINT ttyBase = 0x1000;
+
+static bool receiveAll(void *buffer, int size) {
+    auto data = static_cast<char *>(buffer);
+    while (size > 0) {
+        int n = recv(conn, data, size, 0);
+        if (n <= 0) return false;
+        data += n;
+        size -= n;
+    }
+    return true;
+}
 
 static bool connectTo(const wchar_t *host, const wchar_t *port) {
     ADDRINFOW hints{}, *list;
@@ -43,62 +59,59 @@ static bool connectTo(const wchar_t *host, const wchar_t *port) {
     setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
     setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, (char*)&enabled, sizeof(enabled));
     Byte hdr[8];
-    for (int n = 0; n < 8;) {
-        int count = recv(conn, (char*)hdr + n, 8 - n, 0);
-        if (count <= 0) return false;
-        n += count;
-    }
+    if (!receiveAll(hdr, sizeof hdr)) return false;
     width = hdr[4] * 256 + hdr[5];
     height = hdr[6] * 256 + hdr[7];
-    return !memcmp(hdr, "K3R1", 4) && width && height && width <= 8192 && height <= 8192;
+    return !memcmp(hdr, "K3R2", 4) && width && height && width <= 8192 && height <= 8192;
 }
 
 struct Decoder {
-    HANDLE input{}, output{}, process{};
+    AVCodecContext *context{};
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *decoded = av_frame_alloc();
+    SwsContext *scale{};
+
+    ~Decoder() {
+        sws_free_context(&scale);
+        av_frame_free(&decoded);
+        av_packet_free(&packet);
+        avcodec_free_context(&context);
+    }
+
     bool start() {
-        SECURITY_ATTRIBUTES attr{sizeof(attr), nullptr, TRUE};
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-        if (!CreatePipe(&si.hStdInput, &input, &attr, 65536) ||
-            !CreatePipe(&output, &si.hStdOutput, &attr, 65536) ||
-            !SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0) ||
-            !SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0)) return false;
-        wchar_t cmd[512];
-        swprintf(cmd, std::size(cmd),
-            L"ffmpeg.exe -hide_banner -loglevel error -probesize 32 -analyzeduration 1 "
-            L"-flags low_delay -threads 1 -f h264 -i pipe:0 -vf scale=%d:%d:flags=fast_bilinear "
-            L"-fps_mode passthrough -pix_fmt bgra -c:v rawvideo -threads 1 -f rawvideo pipe:1",
-            width, height);
-        PROCESS_INFORMATION pi{};
-        BOOL ok = CreateProcessW(nullptr, cmd, nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                 nullptr, nullptr, &si, &pi);
-        CloseHandle(si.hStdInput);
-        CloseHandle(si.hStdOutput);
-        if (!ok) return false;
-        CloseHandle(pi.hThread);
-        process = pi.hProcess;
-        return true;
+        const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+        if (!codec || !packet || !decoded) return false;
+        context = avcodec_alloc_context3(codec);
+        if (!context) return false;
+        context->thread_count = 1;
+        context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        return avcodec_open2(context, codec, nullptr) == 0;
     }
-    void feed() {
-        char data[65536];
-        for (;;) {
-            int n = recv(conn, data, sizeof(data), 0);
-            if (n <= 0) break;
-            DWORD written;
-            if (!WriteFile(input, data, n, &written, nullptr) || written != DWORD(n)) break;
-        }
-        CloseHandle(input);
-    }
+
     bool readFrame(std::vector<Byte>& frame) {
-        for (size_t n = 0; n < frame.size();) {
-            DWORD count;
-            if (!ReadFile(output, frame.data() + n, DWORD(frame.size() - n), &count, nullptr) || !count)
+        for (;;) {
+            int result = avcodec_receive_frame(context, decoded);
+            if (result == 0) break;
+            if (result != AVERROR(EAGAIN)) return false;
+
+            uint32_t length;
+            if (!receiveAll(&length, sizeof length)) return false;
+            length = ntohl(length);
+            if (!length || length > 16 * 1024 * 1024 || av_new_packet(packet, length) < 0)
                 return false;
-            n += count;
+            if (!receiveAll(packet->data, packet->size)) return false;
+            result = avcodec_send_packet(context, packet);
+            av_packet_unref(packet);
+            if (result < 0) return false;
         }
-        return true;
+        scale = sws_getCachedContext(scale, decoded->width, decoded->height,
+            static_cast<AVPixelFormat>(decoded->format), width, height, AV_PIX_FMT_BGRA,
+            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+        if (!scale) return false;
+        Byte *dest[] = {frame.data(), nullptr, nullptr, nullptr};
+        int stride[] = {width * 4, 0, 0, 0};
+        return sws_scale(scale, decoded->data, decoded->linesize, 0, decoded->height,
+                         dest, stride) == height;
     }
 };
 
@@ -411,10 +424,9 @@ int wmain(int argc, wchar_t **argv) {
     }
     Decoder decoder;
     if (!decoder.start()) {
-        fprintf(stderr, "无法启动解码器，请确认 ffmpeg.exe 在 PATH 中。\n");
+        fprintf(stderr, "无法初始化 H.264 解码器。\n");
         return 1;
     }
-    std::thread writer([&] { decoder.feed(); });
     std::thread reader;
     size_t size = size_t(width) * height * 4;
     int result;
@@ -424,11 +436,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!result) printf("已解码 %d x %d，%zu 字节。\n", width, height, size);
     } else result = display(decoder, size, reader);
     shutdown(conn, SD_BOTH);
-    TerminateProcess(decoder.process, 0);
     if (reader.joinable()) reader.join();
-    writer.join();
-    CloseHandle(decoder.output);
-    CloseHandle(decoder.process);
     closesocket(conn);
     WSACleanup();
     if (result) fprintf(stderr, "视频流中断或解码失败。\n");

@@ -1,3 +1,4 @@
+#include <arpa/inet.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -39,6 +40,18 @@ static int receive_frame(void)
     return fd;
 }
 
+static int send_all(const uint8_t *data, size_t size, int flags)
+{
+    while (size) {
+        ssize_t n = send(3, data, size, flags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        data += n;
+        size -= n;
+    }
+    return 1;
+}
+
 static int encode(int width, int height, int fps)
 {
     VideoFrameInfo frame = {.eFrameType = FRAME_TYPE_VENC, .eModId = MPP_ID_VENC};
@@ -62,14 +75,9 @@ static int encode(int width, int height, int fps)
         StreamBufferInfo packet = {0};
         ret = VENC_GetStream(0, &packet, 2000);
         if (ret) return ret;
-        size_t off = 0;
-        while (off < packet.u32Size) {
-            ssize_t n = write(3, packet.pu8Addr + off, packet.u32Size - off);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            off += n;
-        }
-        int sent = off == packet.u32Size;
+        uint32_t length = htonl(packet.u32Size);
+        int sent = send_all((const uint8_t *)&length, sizeof length, MSG_MORE) &&
+                   send_all(packet.pu8Addr, packet.u32Size, 0);
         ret = VENC_ReleaseStream(0, &packet);
         if (ret || !sent) return ret;
     }

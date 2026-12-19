@@ -1,6 +1,6 @@
 # K3 远程显示器
 
-适用于 SpacemiT K3 Pico-ITX 和 Bianbu 4.0.9 的 labwc Wayland 桌面。Windows 客户端使用 Win32、GDI 和本机 FFmpeg。
+适用于 SpacemiT K3 Pico-ITX 和 Bianbu 4.0.9 的 labwc Wayland 桌面。Windows 客户端使用 Win32、GDI 和 FFmpeg 的 libavcodec、libswscale 进行进程内解码和像素格式转换。
 
 ## 使用
 
@@ -67,6 +67,8 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 ## 工作方式
 
+视频协议为 `K3R2`，客户端和板端需一起更新。8 字节握手头包含协议标识和宽、高（各 16 位大端整数）。随后每个 H.264 访问单元前有 32 位大端字节长度，客户端收齐后直接提交给 libavcodec。
+
 - 图形会话通过 wlr-randr 设置显示模式和获取鼠标映射。`WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面，远端画面才能包含光标。
 - `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。
 - 切至 TTY 时保持网络连接，切换到 MAP_DUMB 读取和等比缩放路径，由 FFmpeg 转为 NV12 并使用 h264_stcodec 编码。返回图形会话后恢复零拷贝。两条路径均输出 H.264，目标码率为 5 Mbit/s。
@@ -75,7 +77,7 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 ## 构建与部署
 
-Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和 PATH 中的 ffmpeg.exe。板端需要 Bianbu 自带的 labwc、Python 3、支持 h264_stcodec 的 FFmpeg 和 MPP。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
+Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和支持 7z 的 tar.exe。客户端构建脚本首次运行时下载并校验 FFmpeg 9.1 共享开发包，将运行所需的 DLL 复制到 `K3Remote.exe` 同目录。板端需要 Bianbu 自带的 labwc、Python 3、支持 h264_stcodec 的 FFmpeg 和 MPP。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
 
 ```powershell
 ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wf-recorder wlr-randr wtype'

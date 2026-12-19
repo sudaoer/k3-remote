@@ -4,12 +4,40 @@ import signal
 import socket
 import subprocess as sp
 import sys
+import threading
 import time
 
 resolution, fps = sys.argv[1:]
 vkms = os.environ.get("K3_VKMS", "1") == "1"
 output_name = "Virtual-1" if vkms else "K3-REMOTE"
 stopping = False
+
+# tee 在同一管道中先写包含包长的 framecrc 行，再写对应的 H.264 包。
+packet_output = "[f=framecrc:flush_packets=1]pipe:3|[f=data:flush_packets=1]pipe:3"
+
+
+def forward_packets(stream):
+    with stream, socket.fromfd(1, socket.AF_INET, socket.SOCK_STREAM) as client:
+        for line in stream:
+            if line.startswith(b"#"):
+                continue
+            size = int(line.split(b",")[4])
+            packet = stream.read(size)
+            if len(packet) != size:
+                break
+            try:
+                client.sendall(size.to_bytes(4, "big") + packet)
+            except ConnectionError:
+                return
+
+
+def start_encoder(command, stdin=None, prime=False):
+    encoder = sp.Popen(command, stdin=stdin, stdout=None if prime else sp.PIPE)
+    sender = None
+    if encoder.stdout is not None:
+        sender = threading.Thread(target=forward_packets, args=(encoder.stdout,))
+        sender.start()
+    return encoder, sender
 
 
 def stop(*_):
@@ -92,7 +120,7 @@ def capture_drm():
                 "-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", resolution,
                 "-framerate", fps, "-i", "pipe:0", "-pix_fmt", "nv12",
                 "-c:v", "h264_stcodec", "-b:v", "5M", "-g", fps,
-                "-bf", "0", "-flush_packets", "1", "-f", "h264", "pipe:3"
+                "-bf", "0", "-map", "0:v", "-f", "tee", packet_output
             ]
         # 仅 DRM 读取进程需要 GETFB2 权限。
         with source, sink:
@@ -104,7 +132,8 @@ def capture_drm():
                 *(["--prime"] if prime else [])
             ], stdin=sp.DEVNULL, stdout=sink)
             sink.close()
-            encoder = sp.Popen(["sh", "-c", 'exec "$@" 3>&1 1>&2', "sh", *command], stdin=source)
+            encoder, sender = start_encoder(["sh", "-c", 'exec "$@" 3>&1 1>&2', "sh", *command],
+                                            stdin=source, prime=prime)
             try:
                 refresh = time.monotonic() + 2
                 while not stopping:
@@ -130,20 +159,22 @@ def capture_drm():
                 except sp.TimeoutExpired:
                     encoder.kill()
                     encoder.wait()
+                if sender is not None:
+                    sender.join()
                 reader.wait(timeout=4)
 
 
 def capture_wayland(pid, command):
-    encoder = None
+    encoder = sender = None
     refresh = time.monotonic() + 2
     try:
         geometry = output(pid, command, "add")
         os.write(3, geometry)
-        encoder = sp.Popen(command + [
+        encoder, sender = start_encoder(command + [
             "sh", "-c", 'exec "$@" 3>&1 1>&2', "sh",
             "wf-recorder", "-D", "--no-dmabuf", "-o", output_name,
             "-c", "h264_stcodec", "-x", "nv12", "-r", fps, "-p", "b=5000000",
-            "-p", f"g={fps}", "-b", "0", "-m", "h264", "-f", "pipe:3"])
+            "-p", f"g={fps}", "-b", "0", "-m", "tee", "-f", packet_output])
         while not stopping and Path("/proc", pid).exists():
             if encoder.poll() is not None:
                 time.sleep(.5)
@@ -167,6 +198,8 @@ def capture_wayland(pid, command):
             except sp.TimeoutExpired:
                 encoder.kill()
                 encoder.wait()
+        if sender is not None:
+            sender.join()
         if Path("/proc", pid).exists():
             output(pid, command, "remove")
 
