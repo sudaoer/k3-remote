@@ -1,0 +1,140 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "input.h"
+
+static int width, height;
+static const char *resolution, *fps;
+
+static volatile sig_atomic_t stopping;
+
+static void stop(int sig)
+{
+    (void)sig;
+    stopping = 1;
+}
+
+static void stream(int fd, int layout)
+{
+    if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1 ||
+        dup2(fd, STDOUT_FILENO) < 0 || dup2(layout, 3) < 0)
+        _exit(1);
+    execlp("python3", "python3", "capture.py", resolution, fps, (char *)NULL);
+    perror("capture.py");
+    _exit(1);
+}
+
+static void session(int fd)
+{
+    const unsigned char header[] = {'K','3','R','1', width >> 8, width & 255,
+                                   height >> 8, height & 255};
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (send(fd, header, sizeof header, MSG_NOSIGNAL) != sizeof header)
+        return;
+    int layout[2];
+    if (pipe2(layout, O_CLOEXEC))
+        return;
+    pid_t encoder = fork();
+    if (!encoder)
+        stream(fd, layout[1]);
+    close(layout[1]);
+    if (encoder < 0) {
+        close(layout[0]);
+        perror("fork");
+        return;
+    }
+    struct pollfd client[] = {{fd, POLLIN, 0}, {layout[0], POLLIN, 0}};
+    unsigned char packet[8];
+    size_t used = 0;
+    int mapped = 0;
+    while (!stopping && waitpid(encoder, NULL, WNOHANG) == 0) {
+        int ready = poll(client, 2, 250);
+        if (!ready)
+            continue;
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0 || (client[1].revents & (POLLERR | POLLHUP)))
+            break;
+        if (client[1].revents & POLLIN) {
+            char line[128] = {0};
+            if (read(layout[0], line, sizeof line - 1) <= 0 ||
+                sscanf(line, "%d%d%d%d", &offset_x, &offset_y, &desktop_w, &desktop_h) != 4 ||
+                desktop_w < width || desktop_h < height)
+                break;
+            mapped = 1;
+        }
+        if (!client[0].revents)
+            continue;
+        ssize_t n = recv(fd, packet + used, sizeof packet - used, 0);
+        if (n <= 0)
+            break;
+        used += n;
+        if (used == sizeof packet) {
+            if (mapped)
+                input_event(packet, width, height);
+            used = 0;
+        }
+    }
+    input_release();
+    shutdown(fd, SHUT_RDWR);
+    if (waitpid(encoder, NULL, WNOHANG) == 0) {
+        kill(encoder, SIGTERM);
+        while (waitpid(encoder, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    close(layout[0]);
+}
+
+int main(int argc, char **argv)
+{
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(5733)};
+    if ((argc != 2 && argc != 4) || inet_pton(AF_INET, argv[1], &addr.sin_addr) != 1 ||
+        !addr.sin_addr.s_addr) {
+        fprintf(stderr, "请指定板端局域网 IPv4 地址\n");
+        return 1;
+    }
+    resolution = argc == 4 ? argv[2] : "1280x720";
+    fps = argc == 4 ? argv[3] : "30";
+    if ((strcmp(resolution, "1280x720") && strcmp(resolution, "1920x1080")) ||
+        (strcmp(fps, "30") && strcmp(fps, "60"))) {
+        fprintf(stderr, "分辨率可选 1280x720、1920x1080，帧率可选 30、60\n");
+        return 1;
+    }
+    sscanf(resolution, "%dx%d", &width, &height);
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int one = 1;
+    if (listener < 0 ||
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||
+        bind(listener, (struct sockaddr *)&addr, sizeof addr) || listen(listener, 1)) {
+        perror("TCP");
+        return 1;
+    }
+    struct sigaction sa = {.sa_handler = stop};
+    sigaction(SIGTERM, &sa, NULL);
+    if (input_open()) {
+        perror("uinput");
+        return 1;
+    }
+    while (!stopping) {
+        int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("accept");
+            return 1;
+        }
+        session(fd);
+        close(fd);
+    }
+    input_close();
+    return 0;
+}

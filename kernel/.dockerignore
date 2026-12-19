@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!cache/
+cache/*
+!cache/linux.tar.gz
+!cache/headers.deb
+!cache/config

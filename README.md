@@ -1,0 +1,85 @@
+# K3 远程显示器
+
+适用于 SpacemiT K3 Pico-ITX 和 Bianbu 4.0.9 的 labwc Wayland 桌面。Windows 客户端使用 Win32、GDI 和本机 FFmpeg。
+
+## 使用
+
+在项目目录用 PowerShell 7 运行以下命令。
+
+```powershell
+.\run.ps1
+```
+
+脚本读取 SSH 配置中 `k3` 的 IPv4 地址，启动临时服务并打开客户端。可用 `-Board 别名` 指定其他 SSH 配置。
+
+启动时可用 `-Resolution` 选择 `1280x720`（默认）或 `1920x1080`，用 `-Fps` 选择 `30`（默认）或 `60`。两个参数可独立设置。要更换档位，关闭客户端后重新启动。
+
+```powershell
+.\run.ps1 -Resolution 1920x1080 -Fps 60
+```
+
+窗口内容区默认使用远程分辨率，屏幕工作区放不下时等比例缩小。拖动边框或四角调整大小时，窗口内容区保持远程画面的宽高比。点击画面后，客户端捕获键鼠并将指针限制在画面内。按 **Ctrl+Alt** 释放键鼠，连接保持打开。切换到其他窗口也会释放键鼠，再次点击画面即可继续控制。
+
+默认模式直接采集 VKMS 显示器 `Virtual-1`。未登录时显示 SDDM 登录界面。已登录时，虚拟屏扩展当前桌面，可以在屏幕之间移动窗口。关闭客户端后，输入设备和串流服务停止，虚拟屏保持启用。若脚本被强制结束或网络中断，可在恢复连接后手动停止服务。
+
+```powershell
+ssh k3 'sudo systemctl stop k3-remote'
+```
+
+**仅在可信局域网使用。** SSH 负责部署和启停。视频与键鼠共用板端局域网地址的 TCP 5733 端口，单客户端，无认证、无加密。能连接此端口的设备可能控制真实桌面，网络上的明文输入可能包含登录密码。不要将端口映射到公网。
+
+## 切换 Linux 虚拟终端
+
+按 **Ctrl+Alt** 释放键鼠，右键单击窗口标题栏，选择 **切换虚拟终端 → TTY 3**。点击画面后即可使用键盘操作。用同一菜单切回图形界面，SDDM 通常位于 TTY 1，已登录的桌面可能在 TTY 2。可以通过 SSH 运行 `loginctl list-sessions` 查看实际分配。切换会影响板端当前活动终端。
+
+可以在 TTY 已激活时直接连接。TTY 采用内核 fbcon 的分辨率，画面按原比例居中放入视频帧。不同宽高比下会有留边。引导程序和固件界面不可见。
+
+## VKMS 内核虚拟显示器
+
+启动脚本按需加载 `drm_shmem_helper.ko` 和 `vkms.ko`。系统重启后首次使用会重新加载模块，无需替换内核或修改开机配置。可用 `.\run.ps1 -Vkms:$false` 选择仅适用于图形会话的 labwc 虚拟输出模式，该模式不支持 TTY。
+
+**请勿在有未保存工作时关闭再启用 Virtual-1。** 当前 Bianbu 版本的 wlroots 在此操作中可能触发断言，导致桌面会话退出。
+
+当前板子的 `card1`、`card2` 为 SpacemiT 显示控制器，`card3` 为 VKMS。为使 labwc 和 Wayland 客户端使用 PowerVR，板端 `~/.config/labwc/environment` 使用以下配置。其他设备需先核对 DRM 编号。
+
+```ini
+WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3
+WLR_WL_DRM_DEVICE=/dev/dri/card1
+```
+
+登录界面单独在 `/etc/sddm.conf.d/zz-k3-remote.conf` 中配置。修改后保存工作并重启 SDDM，用户桌面配置在下次登录时生效。
+
+```ini
+[General]
+GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3, WLR_WL_DRM_DEVICE=/dev/dri/card1
+```
+
+模块仅适用于本机的 Bianbu 内核 `6.18.3-generic #1.0.11.4`。首次部署到相同版本或重新构建时，在项目根目录执行以下命令。
+
+```powershell
+.\build.ps1
+.\kernel\build.ps1
+.\run.ps1 -Test
+```
+
+模块构建脚本下载[进迭时空官方内核源码](https://github.com/spacemit-com/linux-6.18/commit/010bb57f2d13304633364d4e99418d64ac502743)与[同版内核头文件包](https://archive.spacemit.com/bianbu4/pool/main/l/linux-riscv-spacemit-generic/)，读取板上内核配置并缓存到 `kernel/cache/`。Docker 校验源码、配置和符号版本表后交叉编译，输出至 `out/`，再将两个模块及加载脚本上传至板端 `~/k3-remote/`。加载外部模块会设置内核的 out-of-tree 标记。
+
+## 工作方式
+
+- 默认模式由独立的 `k3-drm` 进程通过 DRM GETFB2 读取 VKMS 主平面并叠加光标。优先使用 MAP_DUMB，映射失败时通过 PRIME 导出 DMA-BUF 并同步 CPU 读取。仅该读取进程由 systemd 授予 CAP_SYS_ADMIN。图形会话通过 wlr-randr 设置显示模式和获取鼠标映射，TTY 采集不依赖 Wayland。
+- FFmpeg 将画面转换为 NV12，通过 h264_stcodec 调用 VPU 编码，目标码率为 5 Mbit/s。
+- systemd 打开两个 /dev/uinput 文件描述符，交给普通用户运行的板端程序。K3 Remote Keyboard 和 K3 Remote Mouse 通过 Linux 输入子系统进入当前座席。键盘按物理键位映射，鼠标按桌面布局进行绝对定位。物理键鼠和远端共享焦点和指针。
+- 可选的 labwc 模式使用 VirtualOutputAdd 和 VirtualOutputRemove 创建和移除 K3-REMOTE，通过 wf-recorder 采集。增删时临时加载 F24 或 F23 快捷键，通过 wtype 触发后恢复原 rc.xml。
+
+## 构建与部署
+
+Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和 PATH 中的 ffmpeg.exe。板端需要 Bianbu 自带的 labwc、Python 3、支持 h264_stcodec 的 FFmpeg 和 MPP。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
+
+```powershell
+ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wf-recorder wlr-randr wtype'
+.\build.ps1
+.\kernel\build.ps1
+.\run.ps1 -Test
+```
+
+构建脚本在本地编译 Windows 客户端，在 Docker 中使用 riscv64-linux-gnu-gcc 交叉编译板端程序，并将程序和会话脚本上传到板端 ~/k3-remote/。测试模式解码首帧后退出。查看板端日志可运行 `ssh k3 'sudo journalctl -u k3-remote -n 80'`。
