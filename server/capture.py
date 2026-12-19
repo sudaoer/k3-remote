@@ -8,8 +8,6 @@ import threading
 import time
 
 resolution, fps = sys.argv[1:]
-vkms = os.environ.get("K3_VKMS", "1") == "1"
-output_name = "Virtual-1" if vkms else "K3-REMOTE"
 stopping = False
 
 # tee 在同一管道中先写包含包长的 framecrc 行，再写对应的 H.264 包。
@@ -75,9 +73,9 @@ def seat():
     return pid, command
 
 
-def output(pid, command, op):
+def output(command, op):
     with Path("output.py").open("rb") as script:
-        return sp.check_output(command + ["python3", "-", op, pid, f"{resolution}@{fps}Hz", output_name],
+        return sp.check_output(command + ["python3", "-", op, f"{resolution}@{fps}Hz"],
                                stdin=script, timeout=6)
 
 
@@ -93,7 +91,7 @@ def capture_drm():
         nonlocal active, geometry
         try:
             current = seat()
-            layout = output(*current, "add" if current != active else "layout") if current else fallback
+            layout = output(current[1], "configure" if current != active else "layout") if current else fallback
             active = current
         except (sp.CalledProcessError, sp.TimeoutExpired):
             active = None
@@ -164,56 +162,5 @@ def capture_drm():
                 reader.wait(timeout=4)
 
 
-def capture_wayland(pid, command):
-    encoder = sender = None
-    refresh = time.monotonic() + 2
-    try:
-        geometry = output(pid, command, "add")
-        os.write(3, geometry)
-        encoder, sender = start_encoder(command + [
-            "sh", "-c", 'exec "$@" 3>&1 1>&2', "sh",
-            "wf-recorder", "-D", "--no-dmabuf", "-o", output_name,
-            "-c", "h264_stcodec", "-x", "nv12", "-r", fps, "-p", "b=5000000",
-            "-p", f"g={fps}", "-b", "0", "-m", "tee", "-f", packet_output])
-        while not stopping and Path("/proc", pid).exists():
-            if encoder.poll() is not None:
-                time.sleep(.5)
-                if not stopping and Path("/proc", pid).exists() and seat() == (pid, command):
-                    raise RuntimeError("硬件编码进程已退出")
-                break
-            time.sleep(.2)
-            if not stopping and Path("/proc", pid).exists() and time.monotonic() >= refresh:
-                refresh = time.monotonic() + 2
-                if seat() != (pid, command):
-                    break
-                current = output(pid, command, "layout")
-                if geometry != current:
-                    geometry = current
-                    os.write(3, geometry)
-    finally:
-        if encoder is not None and encoder.poll() is None:
-            encoder.terminate()
-            try:
-                encoder.wait(timeout=3)
-            except sp.TimeoutExpired:
-                encoder.kill()
-                encoder.wait()
-        if sender is not None:
-            sender.join()
-        if Path("/proc", pid).exists():
-            output(pid, command, "remove")
-
-
 signal.signal(signal.SIGTERM, stop)
-if vkms:
-    capture_drm()
-    sys.exit()
-while not stopping:
-    active = seat()
-    if active:
-        try:
-            capture_wayland(*active)
-        except sp.CalledProcessError:
-            if Path("/proc", active[0]).exists() and seat() == active:
-                raise
-    time.sleep(.2)
+capture_drm()

@@ -29,7 +29,7 @@ VKMS 图形桌面使用 H.264 受限可变码率（CVBR），根据启动参数�
 | 1920×1080 | 30 | 15 Mbps | 30 Mbps |
 | 1920×1080 | 60 | 20 Mbps | 40 Mbps |
 
-默认模式直接采集 VKMS 显示器 `Virtual-1`。未登录时显示 SDDM 登录界面。已登录时，虚拟屏扩展当前桌面，可以在屏幕之间移动窗口。关闭客户端后，输入设备和串流服务停止，虚拟屏保持启用。若脚本被强制结束或网络中断，可在恢复连接后手动停止服务。
+客户端连接后，板端直接采集 VKMS 显示器 `Virtual-1`。未登录时显示 SDDM 登录界面。已登录时，虚拟屏扩展当前桌面，可以在屏幕之间移动窗口。关闭客户端后，输入设备和串流服务停止，虚拟屏保持启用。若脚本被强制结束或网络中断，可在恢复连接后手动停止服务。
 
 ```powershell
 ssh k3 'sudo systemctl stop k3-remote'
@@ -45,7 +45,7 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 ## VKMS 内核虚拟显示器
 
-启动脚本按需加载 `drm_shmem_helper.ko` 和 `vkms.ko`。系统重启后首次使用会重新加载模块，无需替换内核或修改开机配置。可用 `.\run.ps1 -Vkms:$false` 选择仅适用于图形会话的 labwc 虚拟输出模式，该模式不支持 TTY。
+启动脚本按需加载 `drm_shmem_helper.ko` 和 `vkms.ko`。系统重启后首次使用会重新加载模块，无需替换内核或修改开机配置。
 
 **请勿在有未保存工作时关闭再启用 Virtual-1。** 当前 Bianbu 版本的 wlroots 在此操作中可能触发断言，导致桌面会话退出。
 
@@ -80,16 +80,15 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 
 - 图形会话通过 wlr-randr 设置显示模式和获取鼠标映射。`WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面，远端画面才能包含光标。
 - `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。
-- 切至 TTY 时保持网络连接，切换到 MAP_DUMB 读取和等比缩放路径，由 FFmpeg 转为 NV12 并使用 h264_stcodec 编码。返回图形会话后恢复零拷贝。TTY 和可选的 labwc 虚拟输出模式仍向编码器传入 5 Mbps 的目标码率。
+- 切至 TTY 时保持网络连接，切换到 MAP_DUMB 读取和等比缩放路径，由 FFmpeg 转为 NV12 并使用 h264_stcodec 编码。返回图形会话后恢复零拷贝。TTY 的目标码率为 5 Mbps。
 - systemd 打开两个 /dev/uinput 文件描述符，交给普通用户运行的板端程序。K3 Remote Keyboard 和 K3 Remote Mouse 通过 Linux 输入子系统进入当前座席。键盘按物理键位映射，鼠标按桌面布局进行绝对定位。物理键鼠和远端共享焦点和指针。
-- 可选的 labwc 模式使用 VirtualOutputAdd 和 VirtualOutputRemove 创建和移除 K3-REMOTE，通过 wf-recorder 采集。增删时临时加载 F24 或 F23 快捷键，通过 wtype 触发后恢复原 rc.xml。
 
 ## 构建与部署
 
 Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和支持 7z 的 tar.exe。客户端构建脚本首次运行时下载并校验 FFmpeg 9.1 共享开发包，将运行所需的 DLL 复制到 `K3Remote.exe` 同目录。板端需要 Bianbu 自带的 labwc、Python 3、支持 h264_stcodec 的 FFmpeg 和 MPP。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
 
 ```powershell
-ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wf-recorder wlr-randr wtype'
+ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wlr-randr'
 .\build.ps1
 .\kernel\build.ps1
 .\run.ps1 -Test
