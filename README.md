@@ -53,7 +53,7 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 ## VKMS 内核虚拟显示器
 
-启动脚本按需加载 `drm_shmem_helper.ko` 和 `vkms.ko`。系统重启后首次使用会重新加载模块，无需替换内核或修改开机配置。
+`deploy.ps1` 从板端 `~/k3-remote/` 将两个内核模块和加载脚本安装到 root 管理的 `/usr/local/lib/k3-remote/`，并启用 `k3-vkms.service`。该服务等待 `card2` 就绪，在 SDDM 启动前加载 VKMS 并检查 `card3-Virtual-1`。如果等到首次连接时才加载模块，已经启动的登录界面可能无法识别虚拟屏。
 
 **请勿在有未保存工作时关闭再启用 Virtual-1。** 当前 Bianbu 版本的 wlroots 在此操作中可能触发断言，导致桌面会话退出。
 
@@ -77,8 +77,14 @@ GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DIS
 ```powershell
 .\build.ps1
 .\kernel\build.ps1
+.\deploy.ps1
+# 保存板端工作后重启，等待 SSH 和登录界面就绪
+ssh k3 'sudo systemctl reboot'
+ssh k3 'systemctl is-active k3-vkms sddm'
 .\run.ps1 -Test
 ```
+
+板端已有匹配的模块和加载脚本时，可直接从 `deploy.ps1` 开始。更新模块后需重新部署并重启。运行 `.\uninstall.ps1` 可禁用并移除开机服务及其安装的三个文件，已加载的模块保留至重启。两个脚本均支持 `-Board`，不修改下述构建脚本上传的文件、SDDM 或 labwc 的显示配置，也不会自动重启板子。
 
 模块构建脚本下载[进迭时空官方内核源码](https://github.com/spacemit-com/linux-6.18/commit/010bb57f2d13304633364d4e99418d64ac502743)与[同版内核头文件包](https://archive.spacemit.com/bianbu4/pool/main/l/linux-riscv-spacemit-generic/)，读取板上内核配置并缓存到 `kernel/cache/`。Docker 校验源码、配置和符号版本表后交叉编译，输出至 `out/`，再将两个模块及加载脚本上传至板端 `~/k3-remote/`。加载外部模块会设置内核的 out-of-tree 标记。
 
