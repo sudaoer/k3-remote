@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "mode.h"
 
 enum { PRIMARY = 1, MAX_PROPS = 64 };
 
@@ -148,10 +149,8 @@ static int send_prime(int tty)
 int main(int argc, char **argv)
 {
     int tty = argc == 5 && !strcmp(argv[4], "--tty");
-    if ((!tty && argc != 4) || sscanf(argv[2], "%dx%d", &width, &height) != 2 ||
-        width <= 0 || width > 1920 || height <= 0 || height > 1080) return 1;
-    int fps = atoi(argv[3]);
-    if (fps != 30 && fps != 60) return 1;
+    int fps;
+    if ((!tty && argc != 4) || !parse_mode(argv[2], argv[3], &width, &height, &fps)) return 1;
     card = open(argv[1], O_RDWR | O_CLOEXEC);
     // 在文本控制台上首次打开主节点时，主动让出可能自动取得的 DRM master。
     if (card >= 0) ioctl(card, DRM_IOCTL_DROP_MASTER, 0);

@@ -10,7 +10,6 @@
 #include <chrono>
 #include <cstdio>
 #include <mutex>
-#include <numeric>
 #include <thread>
 #include <vector>
 
@@ -19,6 +18,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "../server/mode.h"
 #include "video.h"
 
 using Byte = unsigned char;
@@ -49,7 +49,7 @@ struct VideoClock {
 };
 
 static VideoClock videoClock;
-static int width, height;
+static int width, height, fps;
 static Video video;
 struct Frame {
     std::shared_ptr<AVFrame> gpu;
@@ -110,11 +110,11 @@ static bool handshake() {
     videoClock.offsetUs = nowUs() - int64_t(_byteswap_uint64(stamp));
     width = hdr[4] * 256 + hdr[5];
     height = hdr[6] * 256 + hdr[7];
-    int fps = hdr[8];
-    // 30 Hz 补偿 VKMS 采集前的画面延迟，60 Hz 给采集和声卡队列留出余量。
-    audioDelayUs = fps == 30 ? 50000 : 15000;
-    return !memcmp(hdr, "K3R3", 4) && (fps == 30 || fps == 60) &&
-           width && height && width <= 8192 && height <= 8192;
+    fps = hdr[8];
+    if (memcmp(hdr, "K3R3", 4) || !valid_mode(width, height, fps)) return false;
+    // 按帧周期在 30 Hz 的 50 ms 和 60 Hz 的 15 ms 之间线性插值，区间外沿用端点。
+    audioDelayUs = std::clamp(15000 + 35000 * (60 - fps) / fps, 15000, 50000);
+    return true;
 }
 
 struct Decoder {
@@ -137,7 +137,7 @@ struct Decoder {
         if (!context) return false;
         context->thread_count = 1;
         context->flags |= AV_CODEC_FLAG_LOW_DELAY;
-        if (display) video.enable(context, width, height);
+        if (display) video.enable(context, width, height, fps);
         return avcodec_open2(context, codec, nullptr) == 0;
     }
 
@@ -260,25 +260,30 @@ static void captureInput(HWND window) {
     else SetCursor(nullptr);
 }
 
+static SIZE fitFrame(int w, int h, int sourceW, int sourceH) {
+    int scaledW = MulDiv(h, sourceW, sourceH);
+    int scaledH = MulDiv(w, sourceH, sourceW);
+    // 拖动时任一轴都可能已按比例取整，再次适配窗口和绘制时保留该尺寸。
+    if (scaledW != w && scaledH != h) {
+        w = std::min(w, scaledW);
+        h = std::min(h, scaledH);
+    }
+    return {std::max(1, w), std::max(1, h)};
+}
+
 struct WindowShape {
-    int unitW, unitH, borderW, borderH;
+    int borderW, borderH;
 
     WindowShape() {
-        int divisor = std::gcd(width, height);
-        unitW = width / divisor;
-        unitH = height / divisor;
         RECT frame{};
         AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0);
         borderW = frame.right - frame.left;
         borderH = frame.bottom - frame.top;
     }
 
-    SIZE size(int units) const {
-        return {units * unitW + borderW, units * unitH + borderH};
-    }
-
     SIZE fit(int w, int h) const {
-        return size(std::max(1, std::min((w-borderW)/unitW, (h-borderH)/unitH)));
+        auto [cw, ch] = fitFrame(w - borderW, h - borderH, width, height);
+        return {cw + borderW, ch + borderH};
     }
 
     void resize(RECT &r, WPARAM edge, const RECT &start) const {
@@ -287,12 +292,18 @@ struct WindowShape {
         if (edge != WMSZ_LEFT && edge != WMSZ_RIGHT && !vertical) {
             int dx = std::abs(w - (start.right - start.left));
             int dy = std::abs(h - (start.bottom - start.top));
-            vertical = dy * unitW > dx * unitH;
+            vertical = dy * width > dx * height;
         }
-        int units = vertical ? (h-borderH+unitH/2)/unitH : (w-borderW+unitW/2)/unitW;
-        int minW = GetSystemMetrics(SM_CXMINTRACK) - borderW;
-        int minH = GetSystemMetrics(SM_CYMINTRACK) - borderH;
-        SIZE s = size(std::max({units, (minW+unitW-1)/unitW, (minH+unitH-1)/unitH}));
+        int minW = std::max(1, GetSystemMetrics(SM_CXMINTRACK) - borderW);
+        int minH = std::max(1, GetSystemMetrics(SM_CYMINTRACK) - borderH);
+        if (vertical) {
+            h = std::max({h - borderH, minH, (minW * height + width - 1) / width});
+            w = MulDiv(h, width, height);
+        } else {
+            w = std::max({w - borderW, minW, (minH * width + height - 1) / height});
+            h = MulDiv(w, height, width);
+        }
+        SIZE s{w + borderW, h + borderH};
         if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT)
             r.left = r.right - s.cx;
         else r.right = r.left + s.cx;
@@ -352,9 +363,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         const auto pts = current.pts;
         bool presented = false;
         if ((current.gpu || !current.pixels.empty()) && !IsRectEmpty(&r)) {
-            int w = r.right, h = r.bottom;
-            if (current.w * h > current.h * w) h = MulDiv(w, current.h, current.w);
-            else w = MulDiv(h, current.w, current.h);
+            auto [w, h] = fitFrame(r.right, r.bottom, current.w, current.h);
             int x = (r.right-w)/2, y = (r.bottom-h)/2;
             if (current.gpu) {
                 auto frame = current.gpu;

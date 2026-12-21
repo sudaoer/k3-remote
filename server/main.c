@@ -12,9 +12,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "input.h"
+#include "mode.h"
 
-static int width, height;
-static const char *resolution, *fps;
+static int width, height, fps;
+static const char *resolution, *rate;
 
 static volatile sig_atomic_t stopping;
 
@@ -29,7 +30,7 @@ static void stream(int fd, int layout, int audio)
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1 ||
         dup2(fd, STDOUT_FILENO) < 0 || dup2(layout, 3) < 0 || dup2(audio, 4) < 0)
         _exit(1);
-    execlp("python3", "python3", "capture.py", resolution, fps, (char *)NULL);
+    execlp("python3", "python3", "capture.py", resolution, rate, (char *)NULL);
     perror("capture.py");
     _exit(1);
 }
@@ -37,7 +38,7 @@ static void stream(int fd, int layout, int audio)
 static void session(int fd, int audio)
 {
     unsigned char header[17] = {'K','3','R','3', width >> 8, width & 255,
-                                height >> 8, height & 255, atoi(fps)};
+                                height >> 8, height & 255, fps};
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(audio, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -110,13 +111,11 @@ int main(int argc, char **argv)
         return 1;
     }
     resolution = argc == 4 ? argv[2] : "1280x720";
-    fps = argc == 4 ? argv[3] : "30";
-    if ((strcmp(resolution, "1280x720") && strcmp(resolution, "1920x1080")) ||
-        (strcmp(fps, "30") && strcmp(fps, "60"))) {
-        fprintf(stderr, "分辨率可选 1280x720、1920x1080，帧率可选 30、60\n");
+    rate = argc == 4 ? argv[3] : "30";
+    if (!parse_mode(resolution, rate, &width, &height, &fps)) {
+        fprintf(stderr, "无效的串流模式 %s@%s，请检查宽高、帧率和每秒像素数。\n", resolution, rate);
         return 1;
     }
-    sscanf(resolution, "%dx%d", &width, &height);
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int one = 1;
     if (listener < 0 ||

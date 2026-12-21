@@ -38,6 +38,5 @@ if sys.argv[1] == "configure":
         time.sleep(.1)
     else:
         raise RuntimeError("labwc 未识别或未启用 VKMS 输出 Virtual-1")
-    option = "--mode" if mode.endswith("@60Hz") else "--custom-mode"
-    subprocess.run(["wlr-randr", "--output", NAME, option, mode, "--scale", "1"], check=True)
+    subprocess.run(["wlr-randr", "--output", NAME, "--custom-mode", mode, "--scale", "1"], check=True)
 layout()

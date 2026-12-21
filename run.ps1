@@ -1,12 +1,27 @@
 param(
     [string]$Board = 'k3',
     [switch]$Test,
-    [ValidateSet('1280x720', '1920x1080')]
     [string]$Resolution = '1280x720',
-    [ValidateSet(30, 60)]
-    [int]$Fps = 30
+    [string]$Fps = '30'
 )
 $ErrorActionPreference = 'Stop'
+if ($Resolution -notmatch '\A([1-9][0-9]{2,3})x([1-9][0-9]{2,3})\z') {
+    throw '分辨率请使用 宽x高 格式，例如 1366x768。'
+}
+$width = [int]$Matches[1]
+$height = [int]$Matches[2]
+if ($width -lt 360 -or $width -gt 4096 -or $width % 2 -or
+    $height -lt 360 -or $height -gt 4096 -or $height % 2) {
+    throw '宽和高都必须是 360～4096 的偶数。'
+}
+$pixels = $width * $height
+if ($pixels -lt 640 * 360 -or $pixels -gt 4096 * 2160) {
+    throw '单帧像素数必须在 640×360 到 4096×2160 之间。'
+}
+$maxFps = [Math]::Min(240, [int][Math]::Floor(4096 * 2160 * 60 / $pixels))
+if ($Fps -notmatch '\A[1-9][0-9]{0,2}\z' -or [int]$Fps -gt $maxFps) {
+    throw "$Resolution 下的帧率必须是 1～$maxFps 的整数。"
+}
 $address = (ssh -G $Board | Select-String '^hostname (.+)$').Matches[0].Groups[1].Value
 if ($address -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw '请在 SSH 配置中指定板端 IPv4 地址。' }
 $start = 'cd ~/k3-remote && sh load-vkms.sh && sudo -n systemd-run --collect --unit=k3-remote '

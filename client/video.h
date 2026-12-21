@@ -20,6 +20,7 @@ class Video {
     AVBufferRef *reference{};
     HANDLE ready{};
     int srcW{}, srcH{}, dstW{}, dstH{};
+    UINT frameRate{};
     static constexpr UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     // 与 FFmpeg 解码线程共用同一个 D3D11 即时上下文。
@@ -32,7 +33,7 @@ class Video {
     bool prepare(int w, int h, int width, int height) {
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        desc.InputFrameRate = desc.OutputFrameRate = {60, 1};
+        desc.InputFrameRate = desc.OutputFrameRate = {frameRate, 1};
         desc.InputWidth = w;
         desc.InputHeight = h;
         desc.OutputWidth = width;
@@ -84,7 +85,7 @@ public:
         av_buffer_unref(&reference);
     }
 
-    void enable(AVCodecContext *codec, int width, int height) {
+    void enable(AVCodecContext *codec, int width, int height, UINT fps) {
         AVBufferRef *ref{};
         if (av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
             return;
@@ -101,6 +102,7 @@ public:
         }
         device = d;
         reference = ref;
+        frameRate = fps;
         if (!prepare(width, height, width, height)) return;
         codec->hw_device_ctx = av_buffer_ref(ref);
         if (!codec->hw_device_ctx) return;
