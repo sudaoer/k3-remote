@@ -67,6 +67,8 @@ static int wheelDelta;
 static constexpr UINT streamEnd = WM_APP + 1;
 static constexpr UINT capturedKey = WM_APP + 2;
 static constexpr UINT ttyBase = 0x1000;
+static constexpr UINT originalSize = 0x1100;
+static bool fullscreen;
 
 static bool receiveAll(SOCKET socket, void *buffer, int size) {
     auto data = static_cast<char *>(buffer);
@@ -256,9 +258,27 @@ static LRESULT CALLBACK captureKeyboard(int code, WPARAM msg, LPARAM data) {
     return CallNextHookEx(nullptr, code, msg, data);
 }
 
+static SIZE fitFrame(int w, int h, int sourceW, int sourceH) {
+    int scaledW = MulDiv(h, sourceW, sourceH);
+    int scaledH = MulDiv(w, sourceH, sourceW);
+    // 拖动时任一轴都可能已按比例取整，再次适配窗口和绘制时保留该尺寸。
+    if (scaledW != w && scaledH != h) {
+        w = std::min(w, scaledW);
+        h = std::min(h, scaledH);
+    }
+    return {std::max(1, w), std::max(1, h)};
+}
+
+static RECT frameRect(const RECT &client, int sourceW, int sourceH) {
+    auto [w, h] = fitFrame(client.right, client.bottom, sourceW, sourceH);
+    int x = (client.right - w) / 2, y = (client.bottom - h) / 2;
+    return {x, y, x + w, y + h};
+}
+
 static bool confineMouse(HWND window) {
     RECT r;
     if (!GetClientRect(window, &r) || IsRectEmpty(&r)) return false;
+    r = frameRect(r, width, height);
     MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&r), 2);
     return ClipCursor(&r);
 }
@@ -284,17 +304,6 @@ static void captureInput(HWND window) {
     SetCapture(window);
     if (GetCapture() != window || !confineMouse(window)) releaseInput(window);
     else SetCursor(nullptr);
-}
-
-static SIZE fitFrame(int w, int h, int sourceW, int sourceH) {
-    int scaledW = MulDiv(h, sourceW, sourceH);
-    int scaledH = MulDiv(w, sourceH, sourceW);
-    // 拖动时任一轴都可能已按比例取整，再次适配窗口和绘制时保留该尺寸。
-    if (scaledW != w && scaledH != h) {
-        w = std::min(w, scaledW);
-        h = std::min(h, scaledH);
-    }
-    return {std::max(1, w), std::max(1, h)};
 }
 
 struct WindowShape {
@@ -339,18 +348,57 @@ struct WindowShape {
     }
 };
 
-static RECT workArea(HWND window) {
+static MONITORINFO windowMonitor(HWND window) {
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
-    return monitor.rcWork;
+    return monitor;
+}
+
+static void setOriginalSize(HWND window) {
+    RECT work = windowMonitor(window).rcWork;
+    int availableW = work.right - work.left, availableH = work.bottom - work.top;
+    WindowShape shape;
+    SIZE initial = shape.fit(std::min(availableW, width + shape.borderW),
+                             std::min(availableH, height + shape.borderH));
+    if (IsZoomed(window) || IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    SetWindowPos(window, nullptr, work.left + (availableW-initial.cx)/2,
+                 work.top + (availableH-initial.cy)/2, initial.cx, initial.cy, SWP_NOZORDER);
+}
+
+static void toggleFullscreen(HWND window) {
+    // WINDOWPLACEMENT 只记录普通窗口的矩形，最大化时还要保存实际边界。
+    static WINDOWPLACEMENT saved{};
+    static RECT bounds;
+    LONG style = GetWindowLongW(window, GWL_STYLE);
+    RECT r;
+    if (!fullscreen) {
+        saved.length = sizeof(saved);
+        if (!GetWindowPlacement(window, &saved) || !GetWindowRect(window, &bounds)) return;
+        r = windowMonitor(window).rcMonitor;
+        fullscreen = true;
+        SetWindowLongW(window, GWL_STYLE, (style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP);
+    } else {
+        r = bounds;
+        fullscreen = false;
+        SetWindowLongW(window, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(window, &saved);
+    }
+    SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     static RECT resizeStart;
+    static bool releasedChord, fullscreenKey;
     switch (msg) {
     case WM_SYSCOMMAND: {
         UINT id = UINT(wp) & 0xfff0;
+        if (id == originalSize) {
+            if (fullscreen) toggleFullscreen(window);
+            setOriginalSize(window);
+            return 0;
+        }
         if (id < ttyBase || id >= ttyBase + 12 * 16) break;
         releaseInput(window);
         int index = (id - ttyBase) / 16;
@@ -363,12 +411,13 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         GetWindowRect(window, &resizeStart);
         break;
     case WM_SIZING:
+        if (fullscreen) break;
         WindowShape().resize(*reinterpret_cast<RECT*>(lp), wp, resizeStart);
         return TRUE;
     case WM_WINDOWPOSCHANGING: {
         auto &pos = *reinterpret_cast<WINDOWPOS*>(lp);
         LRESULT result = DefWindowProcW(window, msg, wp, lp);
-        if ((pos.flags & SWP_NOSIZE) || IsIconic(window) || pos.cx <= 0 || pos.cy <= 0)
+        if (fullscreen || (pos.flags & SWP_NOSIZE) || IsIconic(window) || pos.cx <= 0 || pos.cy <= 0)
             return result;
         // 最大化和系统贴靠不会经过 WM_SIZING。
         SIZE s = WindowShape().fit(pos.cx, pos.cy);
@@ -389,12 +438,11 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         const auto pts = current.pts;
         bool presented = false;
         if ((current.gpu || !current.pixels.empty()) && !IsRectEmpty(&r)) {
-            auto [w, h] = fitFrame(r.right, r.bottom, current.w, current.h);
-            int x = (r.right-w)/2, y = (r.bottom-h)/2;
+            RECT target = frameRect(r, current.w, current.h);
             if (current.gpu) {
                 auto frame = current.gpu;
                 guard.unlock();
-                if (!video.present(window, frame.get(), {x, y, x+w, y+h}, r, presented))
+                if (!video.present(window, frame.get(), target, r, presented))
                     PostMessageW(window, streamEnd, 0, 0);
             } else {
                 BITMAPINFO info{};
@@ -404,11 +452,12 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 header.biHeight = -current.h;
                 header.biPlanes = 1;
                 header.biBitCount = 32;
-                int lines = StretchDIBits(dc, x, y, w, h, 0, 0, current.w, current.h,
+                int w = target.right - target.left, h = target.bottom - target.top;
+                int lines = StretchDIBits(dc, target.left, target.top, w, h, 0, 0, current.w, current.h,
                               current.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
                 presented = lines > 0;
                 if (w != r.right || h != r.bottom) {
-                    ExcludeClipRect(dc, x, y, x+w, y+h);
+                    ExcludeClipRect(dc, target.left, target.top, target.right, target.bottom);
                     FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
                 }
             }
@@ -418,16 +467,28 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case capturedKey:
-        if (captured != window) return 0;
-        msg = UINT(wp);
-        [[fallthrough]];
     case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
-        if (captured != window) break;
+        UINT action = msg == capturedKey ? UINT(wp) : msg;
         int key = keycode(lp);
-        bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        bool down = action == WM_KEYDOWN || action == WM_SYSKEYDOWN;
         bool ctrl = key == 37 || key == 105;
         bool alt = key == 64 || key == 108;
+        // 捕获期间钩子吞掉了 Ctrl 和 Alt 的按下消息，释放键鼠后仍需识别随后的 F11。
+        if (!down && (ctrl || alt)) releasedChord = false;
+        if (msg == capturedKey ? key == 95 : wp == VK_F11) {
+            if (fullscreenKey) {
+                if (!down) fullscreenKey = false;
+                return 0;
+            }
+            if (down && (releasedChord || (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) < 0))) {
+                fullscreenKey = true;
+                toggleFullscreen(window);
+                return 0;
+            }
+        }
+        if (captured != window) break;
         if (down && ((ctrl && (keys[64] || keys[108])) || (alt && (keys[37] || keys[105])))) {
+            releasedChord = true;
             releaseInput(window);
             return 0;
         }
@@ -443,9 +504,11 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(window, &r);
         POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (IsRectEmpty(&r)) return 0;
+        r = frameRect(r, width, height);
+        int w = r.right - r.left, h = r.bottom - r.top;
         event(window, 1, false,
-              MulDiv(std::clamp<LONG>(p.x, 0, r.right-1), width-1, std::max<LONG>(1, r.right-1)),
-              MulDiv(std::clamp<LONG>(p.y, 0, r.bottom-1), height-1, std::max<LONG>(1, r.bottom-1)));
+              MulDiv(std::clamp<int>(p.x - r.left, 0, w-1), width-1, std::max(1, w-1)),
+              MulDiv(std::clamp<int>(p.y - r.top, 0, h-1), height-1, std::max(1, h-1)));
         if (msg != WM_MOUSEMOVE) {
             int button = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ? 1 :
                          msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP ? 2 : 3;
@@ -471,7 +534,10 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOVE: case WM_SIZE:
         if (captured == window && (IsIconic(window) || !confineMouse(window))) releaseInput(window);
         break;
-    case WM_KILLFOCUS: case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_DESTROY:
+    case WM_KILLFOCUS:
+        releasedChord = fullscreenKey = false;
+        [[fallthrough]];
+    case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_DESTROY:
         releaseInput(window);
         break;
     case WM_CLOSE: case streamEnd:
@@ -501,15 +567,11 @@ static int display(Decoder &decoder, std::thread &reader) {
         swprintf(label, std::size(label), L"TTY %d", i + 1);
         AppendMenuW(terminals, MF_STRING, ttyBase + i * 16, label);
     }
-    InsertMenuW(GetSystemMenu(window, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_POPUP,
+    HMENU menu = GetSystemMenu(window, FALSE);
+    InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_STRING, originalSize, L"恢复原始大小");
+    InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_POPUP,
                 reinterpret_cast<UINT_PTR>(terminals), L"切换虚拟终端");
-    RECT work = workArea(window);
-    int availableW = work.right - work.left, availableH = work.bottom - work.top;
-    WindowShape shape;
-    SIZE initial = shape.fit(std::min(availableW, width + shape.borderW),
-                             std::min(availableH, height + shape.borderH));
-    SetWindowPos(window, nullptr, work.left + (availableW-initial.cx)/2,
-                 work.top + (availableH-initial.cy)/2, initial.cx, initial.cy, SWP_NOZORDER);
+    setOriginalSize(window);
     ShowWindow(window, SW_SHOW);
     reader = std::thread([window, &decoder] {
         Frame frame;
