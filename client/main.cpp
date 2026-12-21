@@ -50,6 +50,7 @@ struct VideoClock {
 
 static VideoClock videoClock;
 static int width, height, fps;
+static AVCodecID codecId;
 static Video video;
 struct Frame {
     std::shared_ptr<AVFrame> gpu;
@@ -105,13 +106,22 @@ static bool handshake() {
     int timeout = 10000;
     setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
     uint64_t stamp;
-    Byte hdr[9];
-    if (!receiveAll(conn, hdr, sizeof hdr) || !receiveAll(conn, &stamp, sizeof stamp)) return false;
-    videoClock.offsetUs = nowUs() - int64_t(_byteswap_uint64(stamp));
+    Byte hdr[10];
+    if (!receiveAll(conn, hdr, sizeof hdr) || memcmp(hdr, "K3R4", 4)) return false;
     width = hdr[4] * 256 + hdr[5];
     height = hdr[6] * 256 + hdr[7];
     fps = hdr[8];
-    if (memcmp(hdr, "K3R3", 4) || !valid_mode(width, height, fps)) return false;
+    if (!valid_mode(width, height, fps) || !valid_codec(hdr[9], width, height)) return false;
+    switch (hdr[9]) {
+        case K3_H264:  codecId = AV_CODEC_ID_H264;  break;
+        case K3_HEVC:  codecId = AV_CODEC_ID_HEVC;  break;
+        case K3_VP8:   codecId = AV_CODEC_ID_VP8;   break;
+        case K3_VP9:   codecId = AV_CODEC_ID_VP9;   break;
+        case K3_MJPEG: codecId = AV_CODEC_ID_MJPEG; break;
+        default: return false;
+    }
+    if (!receiveAll(conn, &stamp, sizeof stamp)) return false;
+    videoClock.offsetUs = nowUs() - int64_t(_byteswap_uint64(stamp));
     // 按帧周期在 30 Hz 的 50 ms 和 60 Hz 的 15 ms 之间线性插值，区间外沿用端点。
     audioDelayUs = std::clamp(15000 + 35000 * (60 - fps) / fps, 15000, 50000);
     return true;
@@ -131,13 +141,14 @@ struct Decoder {
     }
 
     bool start(bool display) {
-        const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+        const AVCodec *codec = avcodec_find_decoder(codecId);
         if (!codec || !packet || !decoded) return false;
         context = avcodec_alloc_context3(codec);
         if (!context) return false;
         context->thread_count = 1;
         context->flags |= AV_CODEC_FLAG_LOW_DELAY;
-        if (display) video.enable(context, width, height, fps);
+        if (display && codecId != AV_CODEC_ID_VP8 && codecId != AV_CODEC_ID_MJPEG)
+            video.enable(context, width, height, fps);
         return avcodec_open2(context, codec, nullptr) == 0;
     }
 
@@ -151,10 +162,14 @@ struct Decoder {
             uint64_t stamp;
             if (!receiveAll(conn, &stamp, sizeof stamp) || !receiveAll(conn, &length, sizeof length)) return false;
             length = ntohl(length);
-            if (!length || length > 16 * 1024 * 1024 || av_new_packet(packet, length) < 0)
+            if (!length || length > K3_MAX_FRAME_BYTES || av_new_packet(packet, length) < 0)
                 return false;
             packet->pts = _byteswap_uint64(stamp);
             if (!receiveAll(conn, packet->data, packet->size)) return false;
+            // VP9 Profile 0 关键帧可切换尺寸，先释放旧尺寸的 D3D11 参考纹理。
+            if (codecId == AV_CODEC_ID_VP9 && context->pix_fmt == AV_PIX_FMT_D3D11 &&
+                (packet->data[0] & 0xfc) == 0x80)
+                avcodec_flush_buffers(context);
             result = avcodec_send_packet(context, packet);
             av_packet_unref(packet);
             if (result < 0) return false;
@@ -163,15 +178,26 @@ struct Decoder {
         frame.w = decoded->width;
         frame.h = decoded->height;
         if (frame.w <= 0 || frame.h <= 0 || frame.w > 8192 || frame.h > 8192) return false;
+        // K3 的 BGRA 输入按全范围 BT.709 转换，HEVC、VP8 和 JPEG 的码流标记与实测不一致。
+        if (codecId != AV_CODEC_ID_H264) {
+            decoded->colorspace = AVCOL_SPC_BT709;
+            decoded->color_range = AVCOL_RANGE_JPEG;
+        }
         if (decoded->format == AV_PIX_FMT_D3D11) {
             frame.gpu = Video::retain(decoded);
             return bool(frame.gpu);
         }
         frame.gpu.reset();
-        scale = sws_getCachedContext(scale, frame.w, frame.h,
-            static_cast<AVPixelFormat>(decoded->format), frame.w, frame.h, AV_PIX_FMT_BGRA,
-            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+        auto format = static_cast<AVPixelFormat>(decoded->format);
+        if (format == AV_PIX_FMT_YUVJ422P) format = AV_PIX_FMT_YUV422P;
+        scale = sws_getCachedContext(scale, frame.w, frame.h, format,
+            frame.w, frame.h, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
         if (!scale) return false;
+        if (decoded->color_range == AVCOL_RANGE_JPEG) {
+            const int *matrix = sws_getCoefficients(SWS_CS_ITU709);
+            if (sws_setColorspaceDetails(scale, matrix, 1, matrix, 1, 0, 1 << 16, 1 << 16) < 0)
+                return false;
+        }
         frame.pixels.resize(size_t(frame.w) * frame.h * 4);
         Byte *dest[] = {frame.pixels.data(), nullptr, nullptr, nullptr};
         int stride[] = {frame.w * 4, 0, 0, 0};
@@ -519,7 +545,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     Decoder decoder;
     if (!decoder.start(!test)) {
-        fprintf(stderr, "无法初始化 H.264 解码器。\n");
+        fprintf(stderr, "无法初始化 %s 解码器。\n", avcodec_get_name(codecId));
         return 1;
     }
     std::thread reader, audio;
@@ -527,7 +553,8 @@ int wmain(int argc, wchar_t **argv) {
     if (test) {
         Frame frame;
         result = decoder.readFrame(frame) ? 0 : 1;
-        if (!result) printf("已解码 %d x %d，%zu 字节。\n", frame.w, frame.h, frame.pixels.size());
+        if (!result) printf("已解码 %s %d x %d，%zu 字节。\n",
+                            avcodec_get_name(codecId), frame.w, frame.h, frame.pixels.size());
     } else {
         audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs));
         result = display(decoder, reader);

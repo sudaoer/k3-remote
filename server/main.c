@@ -15,7 +15,7 @@
 #include "mode.h"
 
 static int width, height, fps;
-static const char *resolution, *rate;
+static const char *resolution, *rate, *codec;
 
 static volatile sig_atomic_t stopping;
 
@@ -30,22 +30,22 @@ static void stream(int fd, int layout, int audio)
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1 ||
         dup2(fd, STDOUT_FILENO) < 0 || dup2(layout, 3) < 0 || dup2(audio, 4) < 0)
         _exit(1);
-    execlp("python3", "python3", "capture.py", resolution, rate, (char *)NULL);
+    execlp("python3", "python3", "capture.py", resolution, rate, codec, (char *)NULL);
     perror("capture.py");
     _exit(1);
 }
 
 static void session(int fd, int audio)
 {
-    unsigned char header[17] = {'K','3','R','3', width >> 8, width & 255,
-                                height >> 8, height & 255, fps};
+    unsigned char header[18] = {'K','3','R','4', width >> 8, width & 255,
+                                height >> 8, height & 255, fps, parse_codec(codec)};
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(audio, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint64_t timestamp = htobe64(now.tv_sec * 1000000ULL + now.tv_nsec / 1000);
-    memcpy(header + 9, &timestamp, sizeof timestamp);
+    memcpy(header + 10, &timestamp, sizeof timestamp);
     if (send(fd, header, sizeof header, MSG_NOSIGNAL) != sizeof header)
         return;
     int layout[2];
@@ -105,15 +105,20 @@ static void session(int fd, int audio)
 int main(int argc, char **argv)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(5733)};
-    if ((argc != 2 && argc != 4) || inet_pton(AF_INET, argv[1], &addr.sin_addr) != 1 ||
+    if ((argc != 2 && argc != 4 && argc != 5) || inet_pton(AF_INET, argv[1], &addr.sin_addr) != 1 ||
         !addr.sin_addr.s_addr) {
         fprintf(stderr, "请指定板端局域网 IPv4 地址\n");
         return 1;
     }
-    resolution = argc == 4 ? argv[2] : "1280x720";
-    rate = argc == 4 ? argv[3] : "30";
+    resolution = argc >= 4 ? argv[2] : "1280x720";
+    rate = argc >= 4 ? argv[3] : "30";
+    codec = argc == 5 ? argv[4] : "h264";
     if (!parse_mode(resolution, rate, &width, &height, &fps)) {
         fprintf(stderr, "无效的串流模式 %s@%s，请检查宽高、帧率和每秒像素数。\n", resolution, rate);
+        return 1;
+    }
+    if (!valid_codec(parse_codec(codec), width, height)) {
+        fprintf(stderr, "不支持编码 %s 或该编码不支持分辨率 %s。\n", codec, resolution);
         return 1;
     }
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);

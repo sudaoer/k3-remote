@@ -2,7 +2,9 @@ param(
     [string]$Board = 'k3',
     [switch]$Test,
     [string]$Resolution = '1280x720',
-    [string]$Fps = '30'
+    [string]$Fps = '30',
+    [ValidateSet('h264', 'h265', 'hevc', 'vp8', 'vp9', 'mjpeg')]
+    [string]$Codec = 'h264'
 )
 $ErrorActionPreference = 'Stop'
 if ($Resolution -notmatch '\A([1-9][0-9]{2,3})x([1-9][0-9]{2,3})\z') {
@@ -13,6 +15,9 @@ $height = [int]$Matches[2]
 if ($width -lt 360 -or $width -gt 4096 -or $width % 2 -or
     $height -lt 360 -or $height -gt 4096 -or $height % 2) {
     throw '宽和高都必须是 360～4096 的偶数。'
+}
+if ($Codec -eq 'vp8' -and ($width -gt 2048 -or $height -gt 2048)) {
+    throw 'VP8 的宽和高都不能超过 2048。'
 }
 $pixels = $width * $height
 if ($pixels -lt 640 * 360 -or $pixels -gt 4096 * 2160) {
@@ -28,7 +33,7 @@ $start = 'cd ~/k3-remote && sh load-vkms.sh && sudo -n systemd-run --collect --u
 # 使 PipeWire 用户会话在启动用的 SSH 连接退出后仍随串流服务存活。
 $start += '-p PAMName=k3-remote -E XDG_SESSION_CLASS=background '
 $start += '-p KillMode=mixed -p TimeoutStopSec=12s -p OpenFile=/dev/uinput:keyboard -p OpenFile=/dev/uinput:mouse -p User="$(id -un)" -p SupplementaryGroups=video -p WorkingDirectory="$PWD" "$PWD/k3-remote" ' + $address
-$start += " $($Resolution.ToLowerInvariant()) $Fps"
+$start += " $($Resolution.ToLowerInvariant()) $Fps $($Codec.ToLowerInvariant())"
 $start += ' && { for i in $(seq 1 50); do ss -H4ltn "sport = :5733" | grep -q LISTEN && break; sleep 0.1; done; }'
 ssh $Board $start
 if ($LASTEXITCODE) { throw '启动失败，请检查板端部署和服务状态。' }

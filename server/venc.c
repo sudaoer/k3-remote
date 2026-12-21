@@ -57,9 +57,44 @@ static int send_all(const uint8_t *data, size_t size, int flags)
     return 1;
 }
 
+struct Partitions {
+    uint8_t *data;
+    uint64_t pts;
+    uint32_t size, count, per_frame;
+};
+
+static int send_packet(struct Partitions *parts, const StreamBufferInfo *packet)
+{
+    if (parts->pts != packet->u64PTS) {
+        parts->pts = packet->u64PTS;
+        parts->size = parts->count = 0;
+    }
+    if (!packet->u32Size || packet->u32Size > K3_MAX_FRAME_BYTES - parts->size)
+        return -EMSGSIZE;
+    if (packet->eCodecType == MPP_STREAM_CODEC_VP8 || packet->eCodecType == MPP_STREAM_CODEC_VP9) {
+        // MPP 只在关键帧的末片标记 bKeyFrame。用首个关键帧确定本通道的分片数。
+        ++parts->count;
+        if (!parts->per_frame && packet->bKeyFrame) parts->per_frame = parts->count;
+        if (parts->count != parts->per_frame) {
+            if (!parts->data) parts->data = malloc(K3_MAX_FRAME_BYTES);
+            if (!parts->data) return -ENOMEM;
+            memcpy(parts->data + parts->size, packet->pu8Addr, packet->u32Size);
+            parts->size += packet->u32Size;
+            return 1;
+        }
+    }
+    uint64_t timestamp = htobe64(packet->u64PTS);
+    uint32_t length = htonl(parts->size + packet->u32Size);
+    return send_all((const uint8_t *)&timestamp, sizeof timestamp, MSG_MORE) &&
+           send_all((const uint8_t *)&length, sizeof length, MSG_MORE) &&
+           send_all(parts->data, parts->size, MSG_MORE) &&
+           send_all(packet->pu8Addr, packet->u32Size, 0);
+}
+
 static void *send_stream(void *arg)
 {
     int *result = arg;
+    struct Partitions parts = {0};
     while (!finished) {
         StreamBufferInfo packet = {0};
         int ret = VENC_GetStream(0, &packet, 100);
@@ -68,14 +103,12 @@ static void *send_stream(void *arg)
             *result = ret;
             break;
         }
-        uint64_t timestamp = htobe64(packet.u64PTS);
-        uint32_t length = htonl(packet.u32Size);
-        int sent = send_all((const uint8_t *)&timestamp, sizeof timestamp, MSG_MORE) &&
-                   send_all((const uint8_t *)&length, sizeof length, MSG_MORE) &&
-                   send_all(packet.pu8Addr, packet.u32Size, 0);
+        int sent = send_packet(&parts, &packet);
         *result = VENC_ReleaseStream(0, &packet);
+        if (sent < 0) *result = sent;
         if (*result || !sent) break;
     }
+    free(parts.data);
     shutdown(STDIN_FILENO, SHUT_RD);
     return NULL;
 }
@@ -117,8 +150,15 @@ static int encode(int width, int height)
 
 int main(int argc, char **argv)
 {
+    static const MppStreamCodecType codecs[] = {
+        [K3_H264] = MPP_STREAM_CODEC_H264, [K3_HEVC] = MPP_STREAM_CODEC_H265,
+        [K3_VP8] = MPP_STREAM_CODEC_VP8, [K3_VP9] = MPP_STREAM_CODEC_VP9,
+        [K3_MJPEG] = MPP_STREAM_CODEC_MJPEG
+    };
     int width, height, fps;
-    if (argc != 3 || !parse_mode(argv[1], argv[2], &width, &height, &fps)) return 1;
+    if (argc != 4 || !parse_mode(argv[1], argv[2], &width, &height, &fps)) return 1;
+    enum VideoCodec codec = parse_codec(argv[3]);
+    if (!valid_codec(codec, width, height)) return 1;
     signal(SIGPIPE, SIG_IGN);
     // 以 1080p60 的 20 Mbps 为基准，按像素数和帧率调整，给小画面保留码率下限。
     unsigned mbps = (uint64_t)width * height * (fps + 60) * 20 / (1920 * 1080 * 120);
@@ -127,24 +167,32 @@ int main(int argc, char **argv)
     VencRcAttr rc = {
         .enRcMode = VENC_RC_MODE_CVBR,
         .u32BitRate = mbps * 1000000,
-        .u32MaxBitRate = mbps * 2000000,
-        .u32MinQp = 22,
-        .u32MaxQp = 51
+        .u32MaxBitRate = mbps * 2000000
     };
+    if (codec == K3_H264 || codec == K3_HEVC) {
+        rc.u32MinQp = 22;
+        rc.u32MaxQp = 51;
+    }
     VencChnAttr attr = {
-        .eCodecType = MPP_STREAM_CODEC_H264, .eInputPixelFormat = MPP_PIXEL_FORMAT_BGRA,
+        .eCodecType = codecs[codec], .eInputPixelFormat = MPP_PIXEL_FORMAT_BGRA,
         .eFrameBufMode = VENC_FRAME_BUF_DMABUF_EXTERNAL,
         .u32Width = width, .u32Height = height, .u32Align = 4,
-        .u32FrameRate = fps, .u32Gop = fps, .u32Bitrate = rc.u32BitRate, .eRcMode = rc.enRcMode,
-        .u32MinQp = rc.u32MinQp, .u32MaxQp = rc.u32MaxQp
+        .u32FrameRate = fps, .eRcMode = VENC_RC_MODE_FIXQP
     };
+    if (codec != K3_MJPEG) {
+        attr.u32Gop = fps;
+        attr.u32Bitrate = rc.u32BitRate;
+        attr.eRcMode = rc.enRcMode;
+        attr.u32MinQp = rc.u32MinQp;
+        attr.u32MaxQp = rc.u32MaxQp;
+    }
     int ret = SYS_Init();
     if (ret) goto end;
     if ((ret = VB_Init())) goto sys;
     if ((ret = VENC_Init())) goto vb;
     if ((ret = VENC_CreateChn(0, &attr))) goto venc;
     if ((ret = VENC_EnableChn(0))) goto channel;
-    ret = VENC_SetRateControl(0, &rc);
+    if (codec != K3_MJPEG) ret = VENC_SetRateControl(0, &rc);
     if (!ret) ret = encode(width, height);
     VENC_DisableChn(0);
 channel:

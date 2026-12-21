@@ -4,6 +4,28 @@
 #include <stdio.h>
 #include <string.h>
 
+#define K3_MAX_FRAME_BYTES (16 * 1024 * 1024)
+
+enum VideoCodec {
+    K3_INVALID = 0, K3_H264 = 1, K3_HEVC = 2, K3_VP8 = 3, K3_VP9 = 4, K3_MJPEG = 5
+};
+
+static inline enum VideoCodec parse_codec(const char *name)
+{
+    if (!strcmp(name, "h264")) return K3_H264;
+    if (!strcmp(name, "h265") || !strcmp(name, "hevc")) return K3_HEVC;
+    if (!strcmp(name, "vp8")) return K3_VP8;
+    if (!strcmp(name, "vp9")) return K3_VP9;
+    if (!strcmp(name, "mjpeg")) return K3_MJPEG;
+    return K3_INVALID;
+}
+
+static inline int valid_codec(int codec, int width, int height)
+{
+    return codec >= K3_H264 && codec <= K3_MJPEG &&
+           (codec != K3_VP8 || (width <= 2048 && height <= 2048));
+}
+
 static inline int valid_mode(int width, int height, int fps)
 {
     if (width < 360 || width > 4096 || height < 360 || height > 4096 ||
