@@ -58,15 +58,15 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 ## VKMS 内核虚拟显示器
 
-`deploy.ps1` 从板端 `~/k3-remote/` 将两个内核模块和加载脚本安装到 root 管理的 `/usr/local/lib/k3-remote/`，并启用 `k3-vkms.service`。该服务等待 `card2` 就绪，在 SDDM 启动前加载 VKMS 并检查 `card3-Virtual-1`。如果等到首次连接时才加载模块，已经启动的登录界面可能无法识别虚拟屏。
+`deploy.ps1` 将板端程序、模块和脚本部署到 `~/k3-remote/`，将两个内核模块和加载脚本安装到 root 管理的 `/usr/local/lib/k3-remote/`，并启用 `k3-vkms.service`。该服务等待 `card2` 就绪，在 SDDM 启动前加载 VKMS 并检查 `card3-Virtual-1`。如果等到首次连接时才加载模块，已经启动的登录界面可能无法识别虚拟屏。
 
-脚本同时更新板端 `~/k3-remote/` 中的 `capture.py` 和 `output.py`，通过当前用户的 `~/.config/labwc/environment.d/90-k3-remote.env` 让 `labwc -S lxqt-session` 先运行登录脚本。远程连接期间，采集进程在 `$XDG_RUNTIME_DIR/k3-remote.mode` 中保存并锁定目标模式。登录脚本先设置 `Virtual-1`，回读确认分辨率、刷新率和缩放，再启动系统的 `/usr/bin/lxqt-session`，让桌面按目标尺寸绘制壁纸。
+脚本通过当前用户的 `~/.config/labwc/environment.d/90-k3-remote.env` 让 `labwc -S lxqt-session` 先运行登录脚本。远程连接期间，采集进程在 `$XDG_RUNTIME_DIR/k3-remote.mode` 中保存并锁定目标模式。登录脚本先设置 `Virtual-1`，回读确认分辨率、刷新率和缩放，再启动系统的 `/usr/bin/lxqt-session`，让桌面按目标尺寸绘制壁纸。
 
 未连接时直接启动 LXQt。若显示配置失败或超时，登录脚本会在 `~/.local/state/labwc.log` 中记录错误并继续启动桌面。已登录后建立连接时，由采集进程设置显示模式。
 
 **请勿在有未保存工作时关闭再启用 Virtual-1。** 当前 Bianbu 版本的 wlroots 在此操作中可能触发断言，导致桌面会话退出。
 
-当前板子的 `card1`、`card2` 为 SpacemiT 显示控制器，`card3` 为 VKMS。为使 labwc 和 Wayland 客户端使用 PowerVR，板端 `~/.config/labwc/environment` 使用以下配置。其他设备需先核对 DRM 编号。
+当前板子的 `card1`、`card2` 为 SpacemiT 显示控制器，`card3` 为 VKMS。其他设备需先核对 DRM 编号。部署脚本将以下设置写入 `90-k3-remote.env` 指向的 `labwc.env`，让 labwc 和 Wayland 客户端使用 PowerVR。
 
 ```ini
 WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3
@@ -74,7 +74,7 @@ WLR_WL_DRM_DEVICE=/dev/dri/card1
 WLR_NO_HARDWARE_CURSORS=1
 ```
 
-登录界面单独在 `/etc/sddm.conf.d/zz-k3-remote.conf` 中配置。修改后保存工作并重启 SDDM，用户桌面配置在下次登录时生效。
+部署脚本同时创建 `/etc/sddm.conf.d/zz-k3-remote.conf`，保留 Bianbu 默认的登录界面环境变量。若同名文件内容与项目配置不符，部署会停止。登录界面配置在下次启动 SDDM 时生效，用户桌面配置在下次登录时生效。
 
 ```ini
 [General]
@@ -93,9 +93,9 @@ ssh k3 'systemctl is-active k3-vkms sddm'
 .\run.ps1 -Test
 ```
 
-板端已有匹配的模块和加载脚本时，可直接运行 `.\deploy.ps1`。更新模块后需重新部署并重启。仅更新登录脚本时，重新连接后下次登录桌面即可生效。
+已有构建产物时，可直接运行 `.\deploy.ps1`。脚本优先使用本地 `out/` 中的板端程序和模块，缺少的文件沿用板端 `~/k3-remote/` 中的版本。更新模块后需重新部署并重启。
 
-运行 `.\uninstall.ps1` 可禁用并移除开机服务、安装到 `/usr/local/lib/k3-remote/` 的文件和当前用户的登录配置链接，保留 `~/k3-remote/` 中的串流程序和脚本。已加载的模块保留至重启。两个脚本均支持 `-Board`，保留原有的 `labwc/environment` 和 SDDM 配置，不会自动重启板子。
+运行 `.\uninstall.ps1` 会停止串流、禁用并移除开机服务、删除项目的登录配置和两个安装目录中的项目文件。旧版手工写入 `~/.config/labwc/environment` 的三项显示设置与上文完全一致时，脚本会将这三项恢复为 LXQt 模板的原状。其他用户文件、自定义 SDDM 配置及系统依赖包保留。已加载的模块保留至重启。部署和卸载均支持 `-Board`，不会自动重启板子或 SDDM。
 
 模块构建脚本下载[进迭时空官方内核源码](https://github.com/spacemit-com/linux-6.18/commit/010bb57f2d13304633364d4e99418d64ac502743)与[同版内核头文件包](https://archive.spacemit.com/bianbu4/pool/main/l/linux-riscv-spacemit-generic/)，读取板上内核配置并缓存到 `kernel/cache/`。Docker 校验源码、配置和符号版本表后交叉编译，输出至 `out/`，再将两个模块及加载脚本上传至板端 `~/k3-remote/`。加载外部模块会设置内核的 out-of-tree 标记。
 
@@ -115,11 +115,6 @@ ssh k3 'systemctl is-active k3-vkms sddm'
 
 Windows 需要 Docker Desktop（Linux 容器）、LLVM-MinGW 的 clang++、OpenSSH 和支持 7z 的 tar.exe。客户端构建脚本首次运行时下载并校验 FFmpeg 9.1 共享开发包，将运行所需的 DLL 复制到 `K3Remote.exe` 同目录。板端需要 Bianbu 自带的 labwc、Python 3、MPP、WirePlumber、PipeWire 工具及其 PulseAudio 兼容服务、 `pulseaudio-utils`。SSH 用户需要能通过 sudo -n 启停临时服务，并在登录界面以 sddm 身份运行采集程序。本次使用的板子已装好依赖。
 
-```powershell
-ssh k3 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wlr-randr pulseaudio-utils'
-.\build.ps1
-.\kernel\build.ps1
-.\run.ps1 -Test
-```
+首次安装按上方 [VKMS 内核虚拟显示器](#vkms-内核虚拟显示器) 中的步骤操作。缺少 `wlr-randr`、`pactl` 或 `parec` 时，部署脚本会通过 APT 安装 `wlr-randr` 和 `pulseaudio-utils`。
 
 构建脚本在本地编译 Windows 客户端，在 Docker 中下载并校验 Bianbu 的 MPP 1.0.1 包，使用 riscv64-linux-gnu-gcc 交叉编译板端程序，并将程序和会话脚本上传到板端 ~/k3-remote/。板端需要对应的 MPP 运行库。测试模式解码首帧后退出。查看板端日志可运行 `ssh k3 'sudo journalctl -u k3-remote -n 80'`。
