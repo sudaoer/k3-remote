@@ -58,6 +58,10 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 `deploy.ps1` 从板端 `~/k3-remote/` 将两个内核模块和加载脚本安装到 root 管理的 `/usr/local/lib/k3-remote/`，并启用 `k3-vkms.service`。该服务等待 `card2` 就绪，在 SDDM 启动前加载 VKMS 并检查 `card3-Virtual-1`。如果等到首次连接时才加载模块，已经启动的登录界面可能无法识别虚拟屏。
 
+脚本同时更新板端 `~/k3-remote/` 中的 `capture.py` 和 `output.py`，通过当前用户的 `~/.config/labwc/environment.d/90-k3-remote.env` 让 `labwc -S lxqt-session` 先运行登录脚本。远程连接期间，采集进程在 `$XDG_RUNTIME_DIR/k3-remote.mode` 中保存并锁定目标模式。登录脚本先设置 `Virtual-1`，回读确认分辨率、刷新率和缩放，再启动系统的 `/usr/bin/lxqt-session`，让桌面按目标尺寸绘制壁纸。
+
+未连接时直接启动 LXQt。若显示配置失败或超时，登录脚本会在 `~/.local/state/labwc.log` 中记录错误并继续启动桌面。已登录后建立连接时，由采集进程设置显示模式。
+
 **请勿在有未保存工作时关闭再启用 Virtual-1。** 当前 Bianbu 版本的 wlroots 在此操作中可能触发断言，导致桌面会话退出。
 
 当前板子的 `card1`、`card2` 为 SpacemiT 显示控制器，`card3` 为 VKMS。为使 labwc 和 Wayland 客户端使用 PowerVR，板端 `~/.config/labwc/environment` 使用以下配置。其他设备需先核对 DRM 编号。
@@ -87,7 +91,9 @@ ssh k3 'systemctl is-active k3-vkms sddm'
 .\run.ps1 -Test
 ```
 
-板端已有匹配的模块和加载脚本时，可直接从 `deploy.ps1` 开始。更新模块后需重新部署并重启。运行 `.\uninstall.ps1` 可禁用并移除开机服务及其安装的三个文件，已加载的模块保留至重启。两个脚本均支持 `-Board`，不修改下述构建脚本上传的文件、SDDM 或 labwc 的显示配置，也不会自动重启板子。
+板端已有匹配的模块和加载脚本时，可直接运行 `.\deploy.ps1`。更新模块后需重新部署并重启。仅更新登录脚本时，重新连接后下次登录桌面即可生效。
+
+运行 `.\uninstall.ps1` 可禁用并移除开机服务、安装到 `/usr/local/lib/k3-remote/` 的文件和当前用户的登录配置链接，保留 `~/k3-remote/` 中的串流程序和脚本。已加载的模块保留至重启。两个脚本均支持 `-Board`，保留原有的 `labwc/environment` 和 SDDM 配置，不会自动重启板子。
 
 模块构建脚本下载[进迭时空官方内核源码](https://github.com/spacemit-com/linux-6.18/commit/010bb57f2d13304633364d4e99418d64ac502743)与[同版内核头文件包](https://archive.spacemit.com/bianbu4/pool/main/l/linux-riscv-spacemit-generic/)，读取板上内核配置并缓存到 `kernel/cache/`。Docker 校验源码、配置和符号版本表后交叉编译，输出至 `out/`，再将两个模块及加载脚本上传至板端 `~/k3-remote/`。加载外部模块会设置内核的 out-of-tree 标记。
 

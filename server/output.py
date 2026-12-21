@@ -1,19 +1,66 @@
+import fcntl
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 
 NAME = "Virtual-1"
+RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
 
 
 def outputs():
     return json.loads(subprocess.check_output(["wlr-randr", "--json"]))
 
 
-def layout():
+def session_mode():
+    try:
+        with (RUNTIME / "k3-remote.mode").open() as mode:
+            try:
+                fcntl.flock(mode, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return mode.read()
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def matches(output, mode):
+    size, rate = mode.split("@")
+    fps = int(rate.removesuffix("Hz"))
+    # VKMS 的像素时钟取整会造成小幅刷新率偏差。
+    return output["scale"] == 1 and any(
+        m["current"] and f'{m["width"]}x{m["height"]}' == size
+        and abs(m["refresh"] - fps) < 0.01
+        for m in output["modes"])
+
+
+def configure(mode):
+    # 登录脚本和采集进程可能同时发现新会话。
+    with (RUNTIME / "k3-remote-output.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        applied = False
+        deadline = time.monotonic() + 3
+        while True:
+            state = outputs()
+            remote = next((o for o in state if o["name"] == NAME and o["enabled"]), None)
+            if remote and matches(remote, mode):
+                return state
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"未能确认 {NAME} 显示模式 {mode}")
+            if remote and not applied:
+                subprocess.run(["wlr-randr", "--output", NAME, "--custom-mode", mode,
+                                "--scale", "1"], check=True)
+                applied = True
+                continue
+            time.sleep(.1)
+
+
+def layout(state):
     bounds = []
     remote = None
-    for output in outputs():
+    for output in state:
         if not output["enabled"]:
             continue
         mode = next(m for m in output["modes"] if m["current"])
@@ -30,13 +77,12 @@ def layout():
     print(remote[0]-left, remote[1]-top, max(b[2] for b in bounds)-left, max(b[3] for b in bounds)-top)
 
 
-if sys.argv[1] == "configure":
-    mode = sys.argv[2]
-    for _ in range(30):
-        if any(o["name"] == NAME and o["enabled"] for o in outputs()):
-            break
-        time.sleep(.1)
-    else:
-        raise RuntimeError("labwc 未识别或未启用 VKMS 输出 Virtual-1")
-    subprocess.run(["wlr-randr", "--output", NAME, "--custom-mode", mode, "--scale", "1"], check=True)
-layout()
+if sys.argv[1] == "session":
+    mode = session_mode()
+    if mode:
+        configure(mode)
+        print(f"K3 远程桌面已确认 {NAME} {mode}，启动 LXQt")
+elif sys.argv[1] == "configure":
+    layout(configure(sys.argv[2]))
+else:
+    layout(outputs())

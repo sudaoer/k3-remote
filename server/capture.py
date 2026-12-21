@@ -1,3 +1,4 @@
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -127,11 +128,20 @@ def capture_drm():
 
 signal.signal(signal.SIGTERM, stop)
 os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+mode_file = Path(os.environ["XDG_RUNTIME_DIR"]) / "k3-remote.mode"
+pending = mode_file.with_suffix(".mode.tmp")
 done = threading.Event()
 audio = threading.Thread(target=stream_audio, args=(socket.socket(fileno=4), done))
 audio.start()
 try:
-    capture_drm()
+    with pending.open("w") as mode:
+        mode.write(f"{resolution}@{fps}Hz")
+        mode.flush()
+        # 仅在本次串流存活期间向登录会话公布模式。
+        fcntl.flock(mode, fcntl.LOCK_EX)
+        pending.replace(mode_file)
+        capture_drm()
 finally:
     done.set()
+    mode_file.unlink(missing_ok=True)
     audio.join()
