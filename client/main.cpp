@@ -9,7 +9,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -20,6 +22,7 @@ extern "C" {
 
 #include "../server/mode.h"
 #include "video.h"
+#include "session.h"
 
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
@@ -51,7 +54,6 @@ struct VideoClock {
 static VideoClock videoClock;
 static int width, height, fps;
 static AVCodecID codecId;
-static Video video;
 struct Frame {
     std::shared_ptr<AVFrame> gpu;
     int64_t pts{};
@@ -70,9 +72,22 @@ static constexpr UINT ttyBase = 0x1000;
 static constexpr UINT originalSize = 0x1100;
 static bool fullscreen;
 
+static thread_local const std::atomic_bool *startupCancel;
+
+static bool waitSocket(SOCKET socket, short events) {
+    WSAPOLLFD fd{socket, events, 0};
+    auto deadline = GetTickCount64() + 10000;
+    while (!*startupCancel && GetTickCount64() < deadline) {
+        int result = WSAPoll(&fd, 1, 100);
+        if (result) return result > 0 && (fd.revents & events);
+    }
+    return false;
+}
+
 static bool receiveAll(SOCKET socket, void *buffer, int size) {
     auto data = static_cast<char *>(buffer);
     while (size > 0) {
+        if (startupCancel && !waitSocket(socket, POLLRDNORM)) return false;
         int n = recv(socket, data, size, 0);
         if (n <= 0) return false;
         data += n;
@@ -92,7 +107,16 @@ static bool connectTo(SOCKET &conn, const wchar_t *host, const wchar_t *port) {
         conn = WSASocketW(p->ai_family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
                           WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED);
         if (conn == INVALID_SOCKET) continue;
-        if (!connect(conn, p->ai_addr, int(p->ai_addrlen))) break;
+        u_long mode = 1;
+        if (startupCancel) ioctlsocket(conn, FIONBIO, &mode);
+        bool connected = !connect(conn, p->ai_addr, int(p->ai_addrlen));
+        if (startupCancel) {
+            if (!connected && WSAGetLastError() == WSAEWOULDBLOCK)
+                connected = waitSocket(conn, POLLWRNORM);
+            mode = 0;
+            ioctlsocket(conn, FIONBIO, &mode);
+        }
+        if (connected) break;
         closesocket(conn);
         conn = INVALID_SOCKET;
     }
@@ -130,6 +154,7 @@ static bool handshake() {
 }
 
 struct Decoder {
+    Video video;
     AVCodecContext *context{};
     AVPacket *packet = av_packet_alloc();
     AVFrame *decoded = av_frame_alloc();
@@ -207,6 +232,8 @@ struct Decoder {
                          dest, stride) == frame.h;
     }
 };
+
+static std::optional<Decoder> decoder;
 
 static void event(HWND window, Byte type, bool down, int x, int y = 0) {
     Byte data[]{type, Byte(down), Byte(x >> 8), Byte(x), Byte(y >> 8), Byte(y), 0, 0};
@@ -442,7 +469,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             if (current.gpu) {
                 auto frame = current.gpu;
                 guard.unlock();
-                if (!video.present(window, frame.get(), target, r, presented))
+                if (!decoder->video.present(window, frame.get(), target, r, presented))
                     PostMessageW(window, streamEnd, 0, 0);
             } else {
                 BITMAPINFO info{};
@@ -548,8 +575,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(window, msg, wp, lp);
 }
 
-static int display(Decoder &decoder, std::thread &reader) {
-    SetProcessDPIAware();
+static int display(bool startFullscreen, std::thread &reader) {
     WNDCLASSW wc{};
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -573,9 +599,10 @@ static int display(Decoder &decoder, std::thread &reader) {
                 reinterpret_cast<UINT_PTR>(terminals), L"切换虚拟终端");
     setOriginalSize(window);
     ShowWindow(window, SW_SHOW);
-    reader = std::thread([window, &decoder] {
+    if (startFullscreen) toggleFullscreen(window);
+    reader = std::thread([window] {
         Frame frame;
-        while (decoder.readFrame(frame)) {
+        while (decoder->readFrame(frame)) {
             {
                 std::lock_guard guard(frameLock);
                 std::swap(frame, current);
@@ -590,44 +617,116 @@ static int display(Decoder &decoder, std::thread &reader) {
     return int(msg.wParam);
 }
 
+static std::wstring previewAddress(const std::wstring &board) {
+    std::atomic_bool cancel{};
+    std::wstring log;
+    return resolveBoard(board, cancel, log, 1000);
+}
+
+static void closeStreams() {
+    for (auto socket : {conn, sound})
+        if (socket != INVALID_SOCKET) closesocket(socket);
+    conn = sound = INVALID_SOCKET;
+    current = {};
+    decoder.reset();
+}
+
+static bool prepareSession(const Settings &s, std::atomic_bool &cancel, std::wstring &error,
+                           std::wstring &log, std::function<void(std::wstring)> progress) {
+    progress(L"正在解析设备地址…");
+    auto ip = resolveBoard(s.board, cancel, log);
+    if (ip.empty()) {
+        if (!cancel) error = L"无法获取设备的 IPv4 地址。";
+        return false;
+    }
+    progress(L"正在启动板端服务…");
+    if (!startService(s, ip, cancel, log, error)) return false;
+    progress(L"正在连接视频和音频…");
+    startupCancel = &cancel;
+    if (!connectTo(conn, ip.c_str(), L"5733") || !connectTo(sound, ip.c_str(), L"5733")) {
+        error = L"无法连接板端的 TCP 5733 端口。";
+    } else if (!handshake()) {
+        error = L"握手失败，请检查板端协议版本。";
+    } else {
+        progress(L"正在解码首帧…");
+        if (!decoder.emplace().start(true)) error = L"无法初始化视频解码器。";
+        else if (!decoder->readFrame(current)) error = L"无法接收或解码首帧。";
+    }
+    startupCancel = nullptr;
+    if (error.empty() && !cancel) return true;
+    if (cancel) error.clear();
+    closeStreams();
+    progress(L"正在停止板端服务…");
+    if (!stopService(s.board, log)) error = L"无法确认板端服务已停止。";
+    return false;
+}
+
+#include "launcher.h"
+
 int wmain(int argc, wchar_t **argv) {
-    SetConsoleOutputCP(CP_UTF8);
+    bool gui = argc == 1;
+    if (!gui) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            if (_fileno(stdout) < 0) freopen("CONOUT$", "w", stdout);
+            if (_fileno(stderr) < 0) freopen("CONOUT$", "w", stderr);
+        }
+        SetConsoleOutputCP(CP_UTF8);
+    }
     bool test = argc > 1 && !wcscmp(argv[argc-1], L"--test");
     if (test) --argc;
-    if (argc < 2 || argc > 3) {
+    if (!gui && (argc < 2 || argc > 3)) {
         fprintf(stderr, "用法：K3Remote.exe 主机 [端口] [--test]\n");
         return 1;
     }
+    SetProcessDPIAware();
     WSADATA wsa;
-    auto port = argc == 3 ? argv[2] : L"5733";
-    if (WSAStartup(MAKEWORD(2,2), &wsa) || !connectTo(conn, argv[1], port) ||
-        !connectTo(sound, argv[1], port) || !handshake()) {
-        fprintf(stderr, "连接失败或服务端协议不匹配。\n");
+    if (WSAStartup(MAKEWORD(2,2), &wsa)) {
+        if (gui) MessageBoxW(nullptr, L"无法初始化网络。", L"K3 远程显示器", MB_ICONERROR);
+        else fprintf(stderr, "无法初始化网络。\n");
         return 1;
     }
-    Decoder decoder;
-    if (!decoder.start(!test)) {
-        fprintf(stderr, "无法初始化 %s 解码器。\n", avcodec_get_name(codecId));
-        return 1;
+    Settings settings;
+    if (gui) {
+        if (!showLauncher(settings)) {
+            WSACleanup();
+            return 0;
+        }
+        saveSettings(settings);
+    } else {
+        auto port = argc == 3 ? argv[2] : L"5733";
+        if (!connectTo(conn, argv[1], port) || !connectTo(sound, argv[1], port) || !handshake()) {
+            fprintf(stderr, "连接失败或服务端协议不匹配。\n");
+            return 1;
+        }
+        if (!decoder.emplace().start(!test)) {
+            fprintf(stderr, "无法初始化 %s 解码器。\n", avcodec_get_name(codecId));
+            return 1;
+        }
     }
     std::thread reader, audio;
     int result;
     if (test) {
         Frame frame;
-        result = decoder.readFrame(frame) ? 0 : 1;
+        result = decoder->readFrame(frame) ? 0 : 1;
         if (!result) printf("已解码 %s %d x %d，%zu 字节。\n",
                             avcodec_get_name(codecId), frame.w, frame.h, frame.pixels.size());
     } else {
         audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs));
-        result = display(decoder, reader);
+        result = display(settings.fullscreen, reader);
     }
     shutdown(sound, SD_BOTH);
     if (audio.joinable()) audio.join();
-    closesocket(sound);
     shutdown(conn, SD_BOTH);
     if (reader.joinable()) reader.join();
-    closesocket(conn);
+    closeStreams();
     WSACleanup();
-    if (result) fprintf(stderr, "视频流中断或解码失败。\n");
+    if (gui) {
+        std::wstring log;
+        if (!stopService(settings.board, log)) {
+            MessageBoxW(nullptr, log.c_str(), L"K3 远程显示器", MB_ICONWARNING);
+            return 1;
+        }
+        if (result) MessageBoxW(nullptr, L"视频流中断或解码失败。", L"K3 远程显示器", MB_ICONERROR);
+    } else if (result) fprintf(stderr, "视频流中断或解码失败。\n");
     return result;
 }

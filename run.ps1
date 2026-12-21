@@ -43,7 +43,7 @@ try {
         Start-Sleep -Seconds 3
         $options += '--test'
     }
-    & "$PSScriptRoot/client/K3Remote.exe" $address @options
+    & "$PSScriptRoot/client/K3Remote.exe" $address @options | Out-Host
     $result = $LASTEXITCODE
 } finally {
     ssh $Board 'sudo -n systemctl stop k3-remote'
