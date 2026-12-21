@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 static int keyboard_fd = 3, mouse_fd = 4;
-static int offset_x, offset_y, desktop_w, desktop_h;
+static int offset_x, offset_y, remote_w, remote_h, desktop_w, desktop_h;
 static unsigned char pressed[BTN_MIDDLE + 1];
 
 static void emit_input(int fd, unsigned short type, unsigned short code, int value)
@@ -104,6 +104,13 @@ fail:
     }
 }
 
+static int absolute_axis(int pixel, int pixels, int offset, int logical, int desktop)
+{
+    // 将视频像素中心映射到虚拟输出在整个逻辑桌面中的位置。
+    long long position = 65536LL * offset + (2LL * pixel + 1) * 32768 * logical / pixels;
+    return position / desktop;
+}
+
 static void input_event(const unsigned char *p, int width, int height)
 {
     static const int buttons[] = {0, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
@@ -114,8 +121,8 @@ static void input_event(const unsigned char *p, int width, int height)
     case 1:
         if (code >= width || y >= height)
             return;
-        emit_input(mouse_fd, EV_ABS, ABS_X, ((offset_x + code) * 65536U + 32768U) / desktop_w);
-        emit_input(mouse_fd, EV_ABS, ABS_Y, ((offset_y + y) * 65536U + 32768U) / desktop_h);
+        emit_input(mouse_fd, EV_ABS, ABS_X, absolute_axis(code, width, offset_x, remote_w, desktop_w));
+        emit_input(mouse_fd, EV_ABS, ABS_Y, absolute_axis(y, height, offset_y, remote_h, desktop_h));
         emit_input(mouse_fd, EV_SYN, SYN_REPORT, 0);
         break;
     case 2:

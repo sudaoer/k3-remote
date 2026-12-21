@@ -49,7 +49,8 @@ static void session(int fd, int audio)
     if (send(fd, header, sizeof header, MSG_NOSIGNAL) != sizeof header)
         return;
     int layout[2];
-    if (pipe2(layout, O_CLOEXEC))
+    // 分包读取，避免初始布局和缩放后的布局合并。
+    if (pipe2(layout, O_CLOEXEC | O_DIRECT))
         return;
     pid_t encoder = fork();
     if (!encoder)
@@ -75,8 +76,11 @@ static void session(int fd, int audio)
         if (client[1].revents & POLLIN) {
             char line[128] = {0};
             if (read(layout[0], line, sizeof line - 1) <= 0 ||
-                sscanf(line, "%d%d%d%d", &offset_x, &offset_y, &desktop_w, &desktop_h) != 4 ||
-                desktop_w < width || desktop_h < height)
+                sscanf(line, "%d%d%d%d%d%d", &offset_x, &offset_y, &remote_w, &remote_h,
+                       &desktop_w, &desktop_h) != 6 ||
+                remote_w <= 0 || remote_h <= 0 || offset_x < 0 || offset_y < 0 ||
+                desktop_w < remote_w || desktop_h < remote_h ||
+                offset_x > desktop_w - remote_w || offset_y > desktop_h - remote_h)
                 break;
             mapped = 1;
         }

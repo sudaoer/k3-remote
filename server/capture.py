@@ -63,7 +63,8 @@ def tty_size():
 def capture_drm():
     connector = next(Path("/sys/devices/faux/vkms/drm").glob("card*/card*-Virtual-1"))
     card = "/dev/dri/" + connector.parent.name
-    fallback = ("0 0 " + resolution.replace("x", " ") + "\n").encode()
+    pixels = resolution.replace("x", " ")
+    fallback = f"0 0 {pixels} {pixels}\n".encode()
     geometry = fallback
     os.write(3, geometry)
     active = None

@@ -30,7 +30,7 @@ def matches(output, mode):
     size, rate = mode.split("@")
     fps = int(rate.removesuffix("Hz"))
     # VKMS 的像素时钟取整会造成小幅刷新率偏差。
-    return output["scale"] == 1 and any(
+    return any(
         m["current"] and f'{m["width"]}x{m["height"]}' == size
         and abs(m["refresh"] - fps) < 0.01
         for m in output["modes"])
@@ -51,8 +51,7 @@ def configure(mode, *, resume=False):
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"未能确认 {NAME} 显示模式 {mode}")
             if remote and not applied:
-                subprocess.run(["wlr-randr", "--output", NAME, "--custom-mode", mode,
-                                "--scale", "1"], check=True)
+                subprocess.run(["wlr-randr", "--output", NAME, "--custom-mode", mode], check=True)
                 applied = True
                 continue
             time.sleep(.1)
@@ -69,13 +68,15 @@ def layout(state):
         if str(output["transform"]).endswith(("90", "270")):
             w, h = h, w
         x, y = output["position"]["x"], output["position"]["y"]
-        bounds.append((x, y, x + round(w/output["scale"]), y + round(h/output["scale"])))
+        w, h = round(w / output["scale"]), round(h / output["scale"])
+        bounds.append((x, y, x + w, y + h))
         if output["name"] == NAME:
-            remote = x, y
+            remote = x, y, w, h
     if remote is None:
         raise RuntimeError("虚拟输出已断开")
     left, top = min(b[0] for b in bounds), min(b[1] for b in bounds)
-    print(remote[0]-left, remote[1]-top, max(b[2] for b in bounds)-left, max(b[3] for b in bounds)-top)
+    x, y, w, h = remote
+    print(x - left, y - top, w, h, max(b[2] for b in bounds) - left, max(b[3] for b in bounds) - top)
 
 
 if sys.argv[1] == "session":

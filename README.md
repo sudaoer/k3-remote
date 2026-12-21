@@ -64,7 +64,9 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 `deploy.ps1` 将板端程序、模块和脚本部署到 `~/k3-remote/`，将两个内核模块和加载脚本安装到 root 管理的 `/usr/local/lib/k3-remote/`，并启用 `k3-vkms.service`。该服务等待 `card2` 就绪，在 SDDM 启动前加载 VKMS 并检查 `card3-Virtual-1`。如果等到首次连接时才加载模块，已经启动的登录界面可能无法识别虚拟屏。
 
-脚本通过当前用户的 `~/.config/labwc/environment.d/90-k3-remote.env` 让 `labwc -S lxqt-session` 先运行登录脚本。远程连接期间，采集进程在 `$XDG_RUNTIME_DIR/k3-remote.mode` 中保存并锁定目标模式。登录脚本先设置 `Virtual-1`，回读确认分辨率、刷新率和缩放，再启动系统的 `/usr/bin/lxqt-session`，让桌面按目标尺寸绘制壁纸。
+脚本通过当前用户的 `~/.config/labwc/environment.d/90-k3-remote.env` 让 `labwc -S lxqt-session` 先运行登录脚本。远程连接期间，采集进程在 `$XDG_RUNTIME_DIR/k3-remote.mode` 中保存并锁定目标模式。登录脚本先设置 `Virtual-1`，回读确认分辨率和刷新率，再启动系统的 `/usr/bin/lxqt-session`，让桌面按目标尺寸绘制壁纸。
+
+连接期间可以在 K3 的显示器设置中调整 `Virtual-1` 的缩放比例。以 4K、2 倍缩放为例，桌面逻辑尺寸为 1920×1080，视频仍按 3840×2160 编码。鼠标按逻辑布局映射，重新连接时保留当前缩放比例。
 
 未连接时直接启动 LXQt。若显示配置失败或超时，登录脚本会在 `~/.local/state/labwc.log` 中记录错误并继续启动桌面。已登录后建立连接时，由采集进程设置显示模式。
 
