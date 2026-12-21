@@ -36,7 +36,7 @@ def matches(output, mode):
         for m in output["modes"])
 
 
-def configure(mode):
+def configure(mode, *, resume=False):
     # 登录脚本和采集进程可能同时发现新会话。
     with (RUNTIME / "k3-remote-output.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -45,7 +45,8 @@ def configure(mode):
         while True:
             state = outputs()
             remote = next((o for o in state if o["name"] == NAME and o["enabled"]), None)
-            if remote and matches(remote, mode):
+            # 切回桌面时，合成器可能仍报告目标模式，而 VKMS 还在显示 fbcon。
+            if remote and (not resume or applied) and matches(remote, mode):
                 return state
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"未能确认 {NAME} 显示模式 {mode}")
@@ -82,7 +83,7 @@ if sys.argv[1] == "session":
     if mode:
         configure(mode)
         print(f"K3 远程桌面已确认 {NAME} {mode}，启动 LXQt")
-elif sys.argv[1] == "configure":
-    layout(configure(sys.argv[2]))
+elif sys.argv[1] in ("configure", "resume"):
+    layout(configure(sys.argv[2], resume=sys.argv[1] == "resume"))
 else:
     layout(outputs())

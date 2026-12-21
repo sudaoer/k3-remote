@@ -67,12 +67,18 @@ def capture_drm():
     geometry = fallback
     os.write(3, geometry)
     active = None
+    resume = False
 
     def configure():
-        nonlocal active, geometry
+        nonlocal active, geometry, resume
         try:
             current = seat()
-            layout = output(current[1], "configure" if current != active else "layout") if current else fallback
+            if current:
+                op = "configure" if current != active else "layout"
+                layout = output(current[1], "resume" if resume else op)
+                resume = False
+            else:
+                layout = fallback
             active = current
         except (sp.CalledProcessError, sp.TimeoutExpired):
             active = None
@@ -107,6 +113,7 @@ def capture_drm():
                     time.sleep(.1)
                     if terminal.read_text() != previous:
                         active = None
+                        resume = True
                         break
                     if reader.poll() is not None or encoder.poll() is not None:
                         return
