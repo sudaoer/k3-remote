@@ -10,6 +10,8 @@ $ErrorActionPreference = 'Stop'
 $address = (ssh -G $Board | Select-String '^hostname (.+)$').Matches[0].Groups[1].Value
 if ($address -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw '请在 SSH 配置中指定板端 IPv4 地址。' }
 $start = 'cd ~/k3-remote && sh load-vkms.sh && sudo -n systemd-run --collect --unit=k3-remote '
+# 使 PipeWire 用户会话在启动用的 SSH 连接退出后仍随串流服务存活。
+$start += '-p PAMName=k3-remote -E XDG_SESSION_CLASS=background '
 $start += '-p KillMode=mixed -p TimeoutStopSec=12s -p OpenFile=/dev/uinput:keyboard -p OpenFile=/dev/uinput:mouse -p User="$(id -un)" -p SupplementaryGroups=video -p WorkingDirectory="$PWD" "$PWD/k3-remote" ' + $address
 $start += " $($Resolution.ToLowerInvariant()) $Fps"
 $start += ' && { for i in $(seq 1 50); do ss -H4ltn "sport = :5733" | grep -q LISTEN && break; sleep 0.1; done; }'

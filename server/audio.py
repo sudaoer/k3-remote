@@ -18,7 +18,11 @@ def pactl(*args):
 
 
 def devices(kind):
-    return dict(line.split()[:2] for line in pactl("list", "short", kind).splitlines())
+    entries = dict(line.split()[:2] for line in pactl("list", "short", kind).splitlines())
+    # 创建虚拟声卡后，PipeWire 会撤销临时的占位输出。
+    if kind == "sinks":
+        return {i: name for i, name in entries.items() if name != "auto_null"}
+    return entries
 
 
 def attempt(*args):
@@ -42,12 +46,13 @@ class AudioRoute:
             default = pactl("get-default-sink")
             if SINK not in names.values():
                 self.module = None
-                self.default = default
+                self.default = default if default in names.values() else None
                 key = "default.configured.audio.sink"
                 self.automatic = key not in query("pw-metadata", "-n", "default", "0", key)
                 self.original = {i: names[s] for i, s in devices("sink-inputs").items() if s in names}
                 self.module = pactl("load-module", "module-null-sink", "sink_name=" + SINK,
                                     "rate=48000", "channels=2", "sink_properties=device.description=K3_Remote")
+                names = devices("sinks")
             elif self.module is None:
                 return False
             # 应用可显式选择本地输出，迁移这些流之前先静音。
@@ -77,12 +82,13 @@ class AudioRoute:
             print(exc, file=sys.stderr)
             self.module = None
         if self.module is not None:
-            if self.default:
-                attempt("set-default-sink", self.default)
             try:
+                available = set(devices("sinks").values())
+                if self.default in available:
+                    attempt("set-default-sink", self.default)
                 for i in devices("sink-inputs"):
                     target = self.original.get(i, self.default)
-                    if target:
+                    if target in available:
                         attempt("move-sink-input", i, target)
             except ERRORS as exc:
                 print(exc, file=sys.stderr)
