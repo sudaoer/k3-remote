@@ -393,10 +393,13 @@ static void setOriginalSize(HWND window) {
                  work.top + (availableH-initial.cy)/2, initial.cx, initial.cy, SWP_NOZORDER);
 }
 
+static void layoutBar(HWND window);
+
 static void toggleFullscreen(HWND window) {
     // WINDOWPLACEMENT 只记录普通窗口的矩形，最大化时还要保存实际边界。
     static WINDOWPLACEMENT saved{};
     static RECT bounds;
+    releaseInput(window);
     LONG style = GetWindowLongW(window, GWL_STYLE);
     RECT r;
     if (!fullscreen) {
@@ -413,7 +416,10 @@ static void toggleFullscreen(HWND window) {
     }
     SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+    layoutBar(window);
 }
+
+#include "connection_bar.h"
 
 static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     static RECT resizeStart;
@@ -525,6 +531,8 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: {
         bool down = msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN;
+        if (fullscreen && msg == WM_MOUSEMOVE && !buttons[1] && !buttons[2] && !buttons[3] &&
+            revealBar(window, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return 0;
         if (!captured && down) captureInput(window);
         if (captured != window) return 0;
         RECT r;
@@ -559,6 +567,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         SetCursor(nullptr);
         return TRUE;
     case WM_MOVE: case WM_SIZE:
+        layoutBar(window);
         if (captured == window && (IsIconic(window) || !confineMouse(window))) releaseInput(window);
         break;
     case WM_KILLFOCUS:
@@ -575,7 +584,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(window, msg, wp, lp);
 }
 
-static int display(bool startFullscreen, std::thread &reader) {
+static int display(bool startFullscreen, const wchar_t *board, std::thread &reader) {
     WNDCLASSW wc{};
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -587,6 +596,12 @@ static int display(bool startFullscreen, std::thread &reader) {
     HWND window = CreateWindowW(wc.lpszClassName, L"K3 远程桌面", WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, wc.hInstance, nullptr);
     if (!window) return 1;
+    connectionBar = createConnectionBar(window);
+    if (!connectionBar) {
+        DestroyWindow(window);
+        return 1;
+    }
+    SetWindowTextW(connectionBar, board);
     HMENU terminals = CreatePopupMenu();
     for (int i = 0; i < 12; ++i) {
         wchar_t label[16];
@@ -600,6 +615,7 @@ static int display(bool startFullscreen, std::thread &reader) {
     setOriginalSize(window);
     ShowWindow(window, SW_SHOW);
     if (startFullscreen) toggleFullscreen(window);
+    else layoutBar(window);
     reader = std::thread([window] {
         Frame frame;
         while (decoder->readFrame(frame)) {
@@ -712,7 +728,7 @@ int wmain(int argc, wchar_t **argv) {
                             avcodec_get_name(codecId), frame.w, frame.h, frame.pixels.size());
     } else {
         audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs));
-        result = display(settings.fullscreen, reader);
+        result = display(settings.fullscreen, gui ? settings.board.c_str() : argv[1], reader);
     }
     shutdown(sound, SD_BOTH);
     if (audio.joinable()) audio.join();
