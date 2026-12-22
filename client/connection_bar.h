@@ -1,7 +1,5 @@
 #pragma once
 
-#include <dwmapi.h>
-
 static HWND connectionBar;
 static int barDpi, barLeft = -1;
 static bool pinned = true;
@@ -11,41 +9,18 @@ static int barPx(int n) { return MulDiv(n, barDpi, 96); }
 static void layoutBar(HWND window) {
     if (!connectionBar || !IsWindowVisible(window)) return;
     KillTimer(connectionBar, 1);
-    if (IsIconic(window)) {
+    if (!fullscreen || IsIconic(window)) {
         ShowWindow(connectionBar, SW_HIDE);
         return;
     }
-    int x, y, w, h;
-    if (fullscreen) {
-        RECT r = windowMonitor(window).rcMonitor;
-        int available = r.right - r.left;
-        w = std::min(available, barPx(520));
-        h = barPx(34);
-        if (barLeft < 0) barLeft = (available - w) / 2;
-        barLeft = std::clamp(barLeft, 0, available - w);
-        x = r.left + barLeft;
-        y = r.top;
-        if (!pinned) SetTimer(connectionBar, 1, 1200, nullptr);
-    } else {
-        RECT r;
-        GetWindowRect(window, &r);
-        POINT client{};
-        ClientToScreen(window, &client);
-        RECT buttonsRect{};
-        if (FAILED(DwmGetWindowAttribute(window, DWMWA_CAPTION_BUTTON_BOUNDS,
-                                         &buttonsRect, sizeof(buttonsRect))) || IsRectEmpty(&buttonsRect))
-            buttonsRect.left = r.right - r.left - (client.x - r.left) - barPx(138);
-        w = std::min<LONG>(barPx(44), r.left + buttonsRect.left - client.x - barPx(24));
-        x = r.left + buttonsRect.left - w;
-        y = std::max<LONG>(r.top + buttonsRect.top, client.y - barPx(30));
-        if (IsZoomed(window)) y = std::max<LONG>(y, windowMonitor(window).rcWork.top);
-        h = client.y - y;
-        if (w < barPx(18) || h <= 0) {
-            ShowWindow(connectionBar, SW_HIDE);
-            return;
-        }
-    }
-    SetWindowPos(connectionBar, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+    RECT r = windowMonitor(window).rcMonitor;
+    int available = r.right - r.left;
+    int w = std::min(available, barPx(520));
+    if (barLeft < 0) barLeft = (available - w) / 2;
+    barLeft = std::clamp(barLeft, 0, available - w);
+    if (!pinned) SetTimer(connectionBar, 1, 1200, nullptr);
+    SetWindowPos(connectionBar, nullptr, r.left + barLeft, r.top, w, barPx(34),
+                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
     InvalidateRect(connectionBar, nullptr, FALSE);
 }
 
@@ -64,7 +39,7 @@ static bool revealBar(HWND window, POINT p) {
     return true;
 }
 
-enum class BarPart { none, title, pin, minimize, restore, close, expand };
+enum class BarPart { none, title, pin, minimize, restore, close };
 
 static RECT partRect(BarPart part, RECT r) {
     int w = barPx(44);
@@ -81,7 +56,6 @@ static RECT partRect(BarPart part, RECT r) {
 
 static BarPart barHit(RECT r, POINT p) {
     if (!PtInRect(&r, p)) return BarPart::none;
-    if (!fullscreen) return BarPart::expand;
     for (auto part : {BarPart::pin, BarPart::minimize, BarPart::restore, BarPart::close}) {
         RECT hit = partRect(part, r);
         if (PtInRect(&hit, p)) return part;
@@ -96,14 +70,13 @@ static void paintBar(HWND bar, RECT r, BarPart hover) {
         SetDCBrushColor(dc, color);
         FillRect(dc, &area, (HBRUSH)GetStockObject(DC_BRUSH));
     };
-    fill(r, fullscreen ? RGB(0,91,159) : RGB(230,242,252));
+    fill(r, RGB(0,91,159));
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, fullscreen ? RGB(255,255,255) : RGB(0,91,159));
+    SetTextColor(dc, RGB(255,255,255));
     auto draw = [&](BarPart part, const wchar_t *text, const wchar_t *face, int size) {
         RECT area = partRect(part, r);
         if (part == hover && part != BarPart::title)
-            fill(area, part == BarPart::close ? RGB(196,43,28) :
-                       fullscreen ? RGB(36,126,191) : RGB(195,226,250));
+            fill(area, part == BarPart::close ? RGB(196,43,28) : RGB(36,126,191));
         HFONT font = CreateFontW(-barPx(size), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
         auto old = SelectObject(dc, font);
@@ -112,15 +85,13 @@ static void paintBar(HWND bar, RECT r, BarPart hover) {
         DeleteObject(font);
     };
     constexpr auto icons = L"Segoe MDL2 Assets";
-    if (fullscreen) {
-        wchar_t board[256]{};
-        GetWindowTextW(bar, board, std::size(board));
-        draw(BarPart::title, board, L"Segoe UI", 14);
-        draw(BarPart::pin, pinned ? L"\uE77A" : L"\uE718", icons, 15);
-        draw(BarPart::minimize, L"\uE921", icons, 11);
-        draw(BarPart::restore, L"\uE923", icons, 11);
-        draw(BarPart::close, L"\uE8BB", icons, 11);
-    } else draw(BarPart::expand, L"\uE740", icons, 15);
+    wchar_t board[256]{};
+    GetWindowTextW(bar, board, std::size(board));
+    draw(BarPart::title, board, L"Segoe UI", 14);
+    draw(BarPart::pin, pinned ? L"\uE77A" : L"\uE718", icons, 15);
+    draw(BarPart::minimize, L"\uE921", icons, 11);
+    draw(BarPart::restore, L"\uE923", icons, 11);
+    draw(BarPart::close, L"\uE8BB", icons, 11);
     EndPaint(bar, &ps);
 }
 
@@ -157,7 +128,6 @@ static LRESULT CALLBACK barProcedure(HWND bar, UINT msg, WPARAM wp, LPARAM lp) {
                 ClientToScreen(bar, &p);
                 ReleaseCapture();
                 toggleFullscreen(window);
-                if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
                 GetWindowRect(window, &r);
                 SetWindowPos(window, nullptr, p.x - (r.right-r.left)/2, p.y - barPx(16),
                              0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -195,7 +165,7 @@ static LRESULT CALLBACK barProcedure(HWND bar, UINT msg, WPARAM wp, LPARAM lp) {
             layoutBar(window);
             break;
         case BarPart::minimize: ShowWindow(window, SW_MINIMIZE); break;
-        case BarPart::restore: case BarPart::expand: toggleFullscreen(window); break;
+        case BarPart::restore: toggleFullscreen(window); break;
         case BarPart::close: PostMessageW(window, WM_CLOSE, 0, 0); break;
         default: break;
         }

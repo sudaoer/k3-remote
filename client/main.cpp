@@ -395,27 +395,29 @@ static void setOriginalSize(HWND window) {
 
 static void layoutBar(HWND window);
 
+static WINDOWPLACEMENT moveStart{};
+
 static void toggleFullscreen(HWND window) {
-    // WINDOWPLACEMENT 只记录普通窗口的矩形，最大化时还要保存实际边界。
     static WINDOWPLACEMENT saved{};
-    static RECT bounds;
     releaseInput(window);
     LONG style = GetWindowLongW(window, GWL_STYLE);
-    RECT r;
     if (!fullscreen) {
         saved.length = sizeof(saved);
-        if (!GetWindowPlacement(window, &saved) || !GetWindowRect(window, &bounds)) return;
-        r = windowMonitor(window).rcMonitor;
+        if (moveStart.length) saved = moveStart;
+        else if (!GetWindowPlacement(window, &saved)) return;
+        saved.showCmd = SW_SHOWNORMAL;
+        RECT r = windowMonitor(window).rcMonitor;
         fullscreen = true;
         SetWindowLongW(window, GWL_STYLE, (style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP);
+        SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
-        r = bounds;
         fullscreen = false;
         SetWindowLongW(window, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
         SetWindowPlacement(window, &saved);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                 SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
     layoutBar(window);
 }
 
@@ -427,6 +429,10 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SYSCOMMAND: {
         UINT id = UINT(wp) & 0xfff0;
+        if (id == SC_MAXIMIZE && !IsIconic(window)) {
+            if (!fullscreen) toggleFullscreen(window);
+            return 0;
+        }
         if (id == originalSize) {
             if (fullscreen) toggleFullscreen(window);
             setOriginalSize(window);
@@ -442,6 +448,11 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ENTERSIZEMOVE:
         GetWindowRect(window, &resizeStart);
+        moveStart.length = sizeof(moveStart);
+        if (!GetWindowPlacement(window, &moveStart)) moveStart.length = 0;
+        break;
+    case WM_EXITSIZEMOVE:
+        moveStart.length = 0;
         break;
     case WM_SIZING:
         if (fullscreen) break;
@@ -450,9 +461,10 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_WINDOWPOSCHANGING: {
         auto &pos = *reinterpret_cast<WINDOWPOS*>(lp);
         LRESULT result = DefWindowProcW(window, msg, wp, lp);
-        if (fullscreen || (pos.flags & SWP_NOSIZE) || IsIconic(window) || pos.cx <= 0 || pos.cy <= 0)
+        if (fullscreen || IsZoomed(window) || IsIconic(window) ||
+            (pos.flags & SWP_NOSIZE) || pos.cx <= 0 || pos.cy <= 0)
             return result;
-        // 最大化和系统贴靠不会经过 WM_SIZING。
+        // 系统贴靠不会经过 WM_SIZING。
         SIZE s = WindowShape().fit(pos.cx, pos.cy);
         if (!(pos.flags & SWP_NOMOVE)) {
             pos.x += (pos.cx-s.cx)/2;
@@ -566,7 +578,14 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         if (captured != window) break;
         SetCursor(nullptr);
         return TRUE;
-    case WM_MOVE: case WM_SIZE:
+    case WM_SIZE:
+        // Windows 贴靠最大化时可能直接调整窗口，跳过 SC_MAXIMIZE。
+        if (wp == SIZE_MAXIMIZED && !fullscreen) {
+            toggleFullscreen(window);
+            return 0;
+        }
+        [[fallthrough]];
+    case WM_MOVE:
         layoutBar(window);
         if (captured == window && (IsIconic(window) || !confineMouse(window))) releaseInput(window);
         break;
@@ -615,7 +634,6 @@ static int display(bool startFullscreen, const wchar_t *board, std::thread &read
     setOriginalSize(window);
     ShowWindow(window, SW_SHOW);
     if (startFullscreen) toggleFullscreen(window);
-    else layoutBar(window);
     reader = std::thread([window] {
         Frame frame;
         while (decoder->readFrame(frame)) {
