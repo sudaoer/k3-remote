@@ -9,6 +9,7 @@ class Launcher {
     static constexpr DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     static constexpr const wchar_t *codecs[] = {L"h264", L"h265", L"vp8", L"vp9", L"mjpeg"};
     HWND window{}, board{}, address{}, size{}, rate{}, codec{}, hint{}, full{}, status{}, action{}, details{}, logView{};
+    HWND wan{}, targetLabel{}, target{}, maxLabel{}, maximum{}, units{};
     HFONT font{}, heading{};
     HBRUSH background{}, field{};
     COLORREF ink{}, subtle{}, accent{}, warning{};
@@ -23,7 +24,17 @@ class Launcher {
     int px(int n) const { return MulDiv(n, dpi, 96); }
 
     void resize() {
-        RECT r{0, 0, px(448), px(expanded ? 532 : 406)};
+        int extra = Button_GetCheck(wan) == BST_CHECKED ? 46 : 0;
+        for (auto control : {targetLabel, target, maxLabel, maximum, units})
+            ShowWindow(control, extra ? SW_SHOW : SW_HIDE);
+        auto move = [&](HWND control, int x, int y) {
+            SetWindowPos(control, nullptr, px(x), px(y + extra), 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        };
+        move(status, 24, 341);
+        move(action, 312, 343);
+        move(logView, 24, 406);
+        RECT r{0, 0, px(448), px((expanded ? 532 : 406) + extra)};
         AdjustWindowRectEx(&r, style, FALSE, 0);
         RECT work{}, pos{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -55,9 +66,10 @@ class Launcher {
         subtle = dark ? RGB(192,196,202) : RGB(87,95,106);
         accent = dark ? RGB(103,197,255) : RGB(0,99,177);
         warning = dark ? RGB(255,155,145) : RGB(174,38,28);
-        for (auto control : {board, size, rate, codec, logView, details})
+        for (auto control : {board, size, rate, codec, target, maximum, logView, details})
             SetWindowTheme(control, dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
         SetWindowTheme(full, L"", L"");
+        SetWindowTheme(wan, L"", L"");
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 
@@ -103,7 +115,16 @@ class Launcher {
         codec = combo(24, 214, 400, false);
         for (auto item : {L"H.264", L"H.265", L"VP8", L"VP9", L"MJPEG"}) ComboBox_AddString(codec, item);
         hint = add(L"STATIC", L"", 0, 24, 252, 400, 48);
-        full = add(L"BUTTON", L"全屏启动", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 299, 145, 26);
+        full = add(L"BUTTON", L"全屏启动", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 299, 110, 26);
+        wan = add(L"BUTTON", L"广域网自适应", BS_AUTOCHECKBOX | WS_TABSTOP, 145, 299, 150, 26);
+        constexpr DWORD number = WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL;
+        targetLabel = add(L"STATIC", L"目标", 0, 24, 342, 40, 23);
+        target = add(L"EDIT", L"0", number, 64, 340, 86, 27);
+        maxLabel = add(L"STATIC", L"上限", 0, 168, 342, 40, 23);
+        maximum = add(L"EDIT", L"0", number, 208, 340, 86, 27);
+        units = add(L"STATIC", L"kbps · 0 自动", SS_RIGHT, 302, 342, 122, 23);
+        for (auto control : {target, maximum})
+            SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(5), px(5)));
         details = add(L"BUTTON", L"查看日志", WS_TABSTOP, 312, 297, 112, 30);
         status = add(L"STATIC", L"就绪", SS_NOPREFIX, 24, 341, 275, 62);
         action = add(L"BUTTON", L"连接", WS_TABSTOP | BS_OWNERDRAW, 312, 343, 112, 40, IDOK);
@@ -130,6 +151,9 @@ class Launcher {
         for (int i = 0; i < 5; ++i)
             if (s.codec == codecs[i]) ComboBox_SetCurSel(codec, i);
         Button_SetCheck(full, s.fullscreen ? BST_CHECKED : BST_UNCHECKED);
+        Button_SetCheck(wan, s.wan ? BST_CHECKED : BST_UNCHECKED);
+        SetWindowTextW(target, std::to_wstring(s.targetKbps).c_str());
+        SetWindowTextW(maximum, std::to_wstring(s.maxKbps).c_str());
         SetWindowTextW(address, L"");
         SetTimer(window, 1, 350, nullptr);
         update();
@@ -142,8 +166,20 @@ class Launcher {
         if (swscanf(resolution.c_str(), L" %4d %lc %4d %lc", &w, &separator, &h, &tail) != 3 ||
             !wcschr(L"xX×", separator)) w = h = 0;
         if (swscanf(fps.c_str(), L" %3d %lc", &f, &tail) != 1) f = 0;
+        bool adaptive = Button_GetCheck(wan) == BST_CHECKED;
+        if (settings.wan != adaptive) resize();
         settings = {text(board), w, h, f, codecs[std::max(0, int(ComboBox_GetCurSel(codec)))],
-                    Button_GetCheck(full) == BST_CHECKED};
+                    Button_GetCheck(full) == BST_CHECKED, adaptive};
+        if (adaptive) {
+            auto kbps = [](HWND control) {
+                auto value = text(control);
+                if (value.empty() || value.size() > 6 || value.find_first_not_of(L"0123456789") != std::wstring::npos)
+                    return -1;
+                return std::stoi(value);
+            };
+            settings.targetKbps = kbps(target);
+            settings.maxKbps = kbps(maximum);
+        }
         auto problem = validateSettings(settings);
         SetWindowTextW(hint, problem.empty() ? bitrateHint(settings).c_str() : problem.c_str());
         EnableWindow(action, problem.empty());
@@ -164,7 +200,7 @@ class Launcher {
     }
 
     void busy(bool active) {
-        for (auto control : {board, size, rate, codec, full}) EnableWindow(control, !active);
+        for (auto control : {board, size, rate, codec, full, wan, target, maximum}) EnableWindow(control, !active);
         SetWindowTextW(action, active ? L"取消" : L"连接");
         EnableWindow(action, TRUE);
         SetFocus(action);
@@ -243,7 +279,9 @@ class Launcher {
                 else start();
             } else if (HWND(lp) == details && HIWORD(wp) == BN_CLICKED) {
                 toggleLog(!expanded);
-            } else if (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_EDITCHANGE) {
+            } else if (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_EDITCHANGE ||
+                       (HWND(lp) == wan && HIWORD(wp) == BN_CLICKED) ||
+                       ((HWND(lp) == target || HWND(lp) == maximum) && HIWORD(wp) == EN_CHANGE)) {
                 PostMessageW(window, changed, HWND(lp) == board, 0);
             }
             return 0;

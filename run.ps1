@@ -4,7 +4,10 @@ param(
     [string]$Resolution = '1280x720',
     [string]$Fps = '30',
     [ValidateSet('h264', 'h265', 'hevc', 'vp8', 'vp9', 'mjpeg')]
-    [string]$Codec = 'h264'
+    [string]$Codec = 'h264',
+    [switch]$Wan,
+    [int]$TargetKbps = 0,
+    [int]$MaxKbps = 0
 )
 $ErrorActionPreference = 'Stop'
 if ($Resolution -notmatch '\A([1-9][0-9]{2,3})x([1-9][0-9]{2,3})\z') {
@@ -27,6 +30,12 @@ $maxFps = [Math]::Min(240, [int][Math]::Floor(4096 * 2160 * 60 / $pixels))
 if ($Fps -notmatch '\A[1-9][0-9]{0,2}\z' -or [int]$Fps -gt $maxFps) {
     throw "$Resolution 下的帧率必须是 1～$maxFps 的整数。"
 }
+if (!$Wan -and ($TargetKbps -or $MaxKbps)) { throw '设置码率时请指定 -Wan。' }
+if ($Wan -and $Codec -eq 'mjpeg') { throw '广域网模式不支持 MJPEG，请选择其他编码。' }
+foreach ($kbps in $TargetKbps, $MaxKbps) {
+    if ($kbps -and ($kbps -lt 128 -or $kbps -gt 200000)) { throw '码率请填 0 或 128～200000 的整数。' }
+}
+if ($MaxKbps -and $TargetKbps -gt $MaxKbps) { throw '目标码率不能超过上限。' }
 $address = (ssh -G $Board | Select-String '^hostname (.+)$').Matches[0].Groups[1].Value
 if ($address -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw '请在 SSH 配置中指定板端 IPv4 地址。' }
 $start = 'cd ~/k3-remote && sh load-vkms.sh && sudo -n systemd-run --collect --unit=k3-remote '
@@ -34,6 +43,7 @@ $start = 'cd ~/k3-remote && sh load-vkms.sh && sudo -n systemd-run --collect --u
 $start += '-p PAMName=k3-remote -E XDG_SESSION_CLASS=background '
 $start += '-p KillMode=mixed -p TimeoutStopSec=12s -p OpenFile=/dev/uinput:keyboard -p OpenFile=/dev/uinput:mouse -p User="$(id -un)" -p SupplementaryGroups=video -p WorkingDirectory="$PWD" "$PWD/k3-remote" ' + $address
 $start += " $($Resolution.ToLowerInvariant()) $Fps $($Codec.ToLowerInvariant())"
+if ($Wan) { $start += " wan $TargetKbps $MaxKbps" }
 $start += ' && { for i in $(seq 1 50); do ss -H4ltn "sport = :5733" | grep -q LISTEN && break; sleep 0.1; done; }'
 ssh $Board $start
 if ($LASTEXITCODE) { throw '启动失败，请检查板端部署和服务状态。' }

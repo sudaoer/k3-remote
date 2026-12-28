@@ -16,6 +16,7 @@
 
 static int width, height, fps;
 static const char *resolution, *rate, *codec;
+static const char *target_kbps, *max_kbps;
 
 static volatile sig_atomic_t stopping;
 
@@ -30,7 +31,8 @@ static void stream(int fd, int layout, int audio)
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1 ||
         dup2(fd, STDOUT_FILENO) < 0 || dup2(layout, 3) < 0 || dup2(audio, 4) < 0)
         _exit(1);
-    execlp("python3", "python3", "capture.py", resolution, rate, codec, (char *)NULL);
+    execlp("python3", "python3", "capture.py", resolution, rate, codec,
+           target_kbps, max_kbps, (char *)NULL);
     perror("capture.py");
     _exit(1);
 }
@@ -109,14 +111,15 @@ static void session(int fd, int audio)
 int main(int argc, char **argv)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(5733)};
-    if ((argc != 2 && argc != 4 && argc != 5) || inet_pton(AF_INET, argv[1], &addr.sin_addr) != 1 ||
+    if ((argc != 2 && argc != 4 && argc != 5 && argc != 8) ||
+        inet_pton(AF_INET, argv[1], &addr.sin_addr) != 1 ||
         !addr.sin_addr.s_addr) {
-        fprintf(stderr, "请指定板端局域网 IPv4 地址\n");
+        fprintf(stderr, "请指定板端 IPv4 地址\n");
         return 1;
     }
     resolution = argc >= 4 ? argv[2] : "1280x720";
     rate = argc >= 4 ? argv[3] : "30";
-    codec = argc == 5 ? argv[4] : "h264";
+    codec = argc >= 5 ? argv[4] : "h264";
     if (!parse_mode(resolution, rate, &width, &height, &fps)) {
         fprintf(stderr, "无效的串流模式 %s@%s，请检查宽高、帧率和每秒像素数。\n", resolution, rate);
         return 1;
@@ -124,6 +127,16 @@ int main(int argc, char **argv)
     if (!valid_codec(parse_codec(codec), width, height)) {
         fprintf(stderr, "不支持编码 %s 或该编码不支持分辨率 %s。\n", codec, resolution);
         return 1;
+    }
+    if (argc == 8) {
+        int target, maximum;
+        if (strcmp(argv[5], "wan") || parse_codec(codec) == K3_MJPEG ||
+            !parse_wan_rates(width, height, fps, argv[6], argv[7], &target, &maximum)) {
+            fprintf(stderr, "无效的广域网编码或码率设置。\n");
+            return 1;
+        }
+        target_kbps = argv[6];
+        max_kbps = argv[7];
     }
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int one = 1;

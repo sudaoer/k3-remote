@@ -36,6 +36,35 @@ static inline int valid_mode(int width, int height, int fps)
            pixels * fps <= 4096 * 2160 * 60;
 }
 
+// 以 kbps 为单位。0 由画面规格或用户给出的另一项预算确定。
+static inline int wan_rates(int width, int height, int fps, int *target, int *maximum)
+{
+    if (!valid_mode(width, height, fps) ||
+        (*target && (*target < 128 || *target > 200000)) ||
+        (*maximum && (*maximum < 128 || *maximum > 200000))) return 0;
+    if (!*target) {
+        int pixels = width * height;
+        int base = pixels <= 1280 * 720 ? 1500 : pixels <= 1920 * 1080 ? 3000 :
+                   pixels <= 2560 * 1440 ? 5000 : 10000;
+        *target = base * (fps * 2 + 30) / 90;
+        if (*maximum && *target > *maximum) *target = *maximum;
+    }
+    if (!*maximum) {
+        *maximum = *target + *target / 2;
+        if (*maximum > 200000) *maximum = 200000;
+    }
+    return *target <= *maximum;
+}
+
+static inline int parse_wan_rates(int width, int height, int fps, const char *goal,
+                                  const char *limit, int *target, int *maximum)
+{
+    return strlen(goal) <= 6 && strlen(limit) <= 6 &&
+           !goal[strspn(goal, "0123456789")] && !limit[strspn(limit, "0123456789")] &&
+           sscanf(goal, "%d", target) == 1 && sscanf(limit, "%d", maximum) == 1 &&
+           wan_rates(width, height, fps, target, maximum);
+}
+
 static inline int parse_mode(const char *size, const char *rate, int *width, int *height, int *fps)
 {
     char extra;

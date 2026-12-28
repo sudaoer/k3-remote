@@ -156,7 +156,7 @@ int main(int argc, char **argv)
         [K3_MJPEG] = MPP_STREAM_CODEC_MJPEG
     };
     int width, height, fps;
-    if (argc != 4 || !parse_mode(argv[1], argv[2], &width, &height, &fps)) return 1;
+    if ((argc != 4 && argc != 6) || !parse_mode(argv[1], argv[2], &width, &height, &fps)) return 1;
     enum VideoCodec codec = parse_codec(argv[3]);
     if (!valid_codec(codec, width, height)) return 1;
     signal(SIGPIPE, SIG_IGN);
@@ -169,6 +169,14 @@ int main(int argc, char **argv)
         .u32BitRate = mbps * 1000000,
         .u32MaxBitRate = mbps * 2000000
     };
+    if (argc == 6) {
+        int target, maximum;
+        if (codec == K3_MJPEG ||
+            !parse_wan_rates(width, height, fps, argv[4], argv[5], &target, &maximum)) return 1;
+        rc.u32BitRate = target * 1000;
+        rc.u32MaxBitRate = maximum * 1000;
+        fprintf(stderr, "广域网视频目标 %d kbps，上限 %d kbps\n", target, maximum);
+    }
     if (codec == K3_H264 || codec == K3_HEVC) {
         rc.u32MinQp = 22;
         rc.u32MaxQp = 51;

@@ -10,7 +10,7 @@ import threading
 
 from audio import stream_audio
 
-resolution, fps, codec = sys.argv[1:]
+resolution, fps, codec, *rates = sys.argv[1:]
 stopping = False
 
 def stop(*_):
@@ -106,7 +106,7 @@ def capture_drm():
                 *([] if graphical else ["--tty"])
             ], stdin=sp.DEVNULL, stdout=sink)
             sink.close()
-            encoder = sp.Popen(["sh", "-c", 'exec "$@" 3>&1 1>&2', "sh", "./k3-venc", size, fps, codec],
+            encoder = sp.Popen(["sh", "-c", 'exec "$@" 3>&1 1>&2', "sh", "./k3-venc", size, fps, codec, *rates],
                                stdin=source)
             try:
                 refresh = time.monotonic() + 2

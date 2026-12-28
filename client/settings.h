@@ -14,6 +14,8 @@ struct Settings {
     int width = 1280, height = 720, fps = 30;
     std::wstring codec = L"h264";
     bool fullscreen = false;
+    bool wan = false;
+    int targetKbps = 0, maxKbps = 0;
 };
 
 inline bool validBoardName(const std::wstring &name) {
@@ -40,12 +42,24 @@ inline std::wstring validateSettings(const Settings &s) {
         int limit = std::min(240, 4096 * 2160 * 60 / (s.width * s.height));
         return L"当前分辨率下的帧率必须是 1～" + std::to_wstring(limit) + L" 的整数。";
     }
+    if (s.wan) {
+        if (s.codec == L"mjpeg") return L"广域网自适应不支持 MJPEG，请选择其他编码。";
+        int target = s.targetKbps, maximum = s.maxKbps;
+        if (!wan_rates(s.width, s.height, s.fps, &target, &maximum))
+            return L"码率请填 0 或 128～200000 的整数，目标不能超过上限。";
+    }
     return {};
 }
 
 inline std::wstring bitrateHint(const Settings &s) {
     if (s.codec == L"mjpeg") return L"MJPEG 码率随画面内容变化，带宽占用可能较高。";
     if (!valid_mode(s.width, s.height, s.fps)) return {};
+    if (s.wan) {
+        int target = s.targetKbps, maximum = s.maxKbps;
+        if (!wan_rates(s.width, s.height, s.fps, &target, &maximum)) return {};
+        return L"初始目标 " + std::to_wstring(target) + L" kbps · 上限 " +
+               std::to_wstring(maximum) + L" kbps";
+    }
     // 与板端 venc.c 的 CVBR 目标值及下限保持一致。
     int mbps = int(int64_t(s.width) * s.height * (s.fps + 60) * 20 / (1920 * 1080 * 120));
     mbps = std::max(mbps, (s.fps + 30) * 4 / 30);
@@ -96,6 +110,7 @@ inline Settings loadSettings(std::wstring board = L"") {
                      nullptr, buffer, &bytes) == ERROR_SUCCESS) {
         std::wistringstream values(buffer);
         if (values >> s.width >> s.height >> s.fps >> s.codec >> s.fullscreen &&
+            ((values >> std::ws).eof() || values >> s.wan >> s.targetKbps >> s.maxKbps) &&
             validateSettings(s).empty()) return s;
     }
     return Settings{board};
@@ -104,7 +119,8 @@ inline Settings loadSettings(std::wstring board = L"") {
 inline void saveSettings(const Settings &s) {
     if (!validateSettings(s).empty()) return;
     std::wostringstream values;
-    values << s.width << L' ' << s.height << L' ' << s.fps << L' ' << s.codec << L' ' << s.fullscreen;
+    values << s.width << L' ' << s.height << L' ' << s.fps << L' ' << s.codec << L' ' << s.fullscreen
+           << L' ' << s.wan << L' ' << s.targetKbps << L' ' << s.maxKbps;
     auto write = [](const wchar_t *key, const wchar_t *name, const std::wstring &value) {
         return RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, value.c_str(),
                                DWORD((value.size() + 1) * sizeof(wchar_t)));
