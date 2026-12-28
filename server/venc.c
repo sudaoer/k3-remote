@@ -203,7 +203,8 @@ int main(int argc, char **argv)
         .u32FrameRate = fps, .eRcMode = VENC_RC_MODE_FIXQP
     };
     if (codec != K3_MJPEG) {
-        attr.u32Gop = fps;
+        // 可靠视频流减少周期性大帧，创建通道时仍立即产生首个关键帧。
+        attr.u32Gop = argc == 6 ? (fps > 60 ? 240 : 4 * fps) : fps;
         attr.u32Bitrate = rc.u32BitRate;
         attr.eRcMode = rc.enRcMode;
         attr.u32MinQp = rc.u32MinQp;
