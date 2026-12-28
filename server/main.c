@@ -37,6 +37,13 @@ static void stream(int fd, int layout, int audio)
     _exit(1);
 }
 
+static uint64_t now_us(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000000ULL + now.tv_nsec / 1000;
+}
+
 static void session(int fd, int audio)
 {
     unsigned char header[18] = {'K','3','R',target_kbps ? '5' : '4', width >> 8, width & 255,
@@ -44,15 +51,13 @@ static void session(int fd, int audio)
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(audio, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t timestamp = htobe64(now.tv_sec * 1000000ULL + now.tv_nsec / 1000);
+    uint64_t timestamp = htobe64(now_us());
     memcpy(header + 10, &timestamp, sizeof timestamp);
     if (send(fd, header, sizeof header, MSG_NOSIGNAL) != sizeof header)
         return;
     int layout[2];
-    // 分包读取，避免初始布局和缩放后的布局合并。
-    if (pipe2(layout, O_CLOEXEC | O_DIRECT))
+    // 正向接收桌面布局，反向向编码器传递解码反馈，均保留消息边界。
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, layout))
         return;
     pid_t encoder = fork();
     if (!encoder)
@@ -63,12 +68,14 @@ static void session(int fd, int audio)
         perror("fork");
         return;
     }
-    struct pollfd client[] = {{fd, POLLIN, 0}, {layout[0], POLLIN, 0}};
+    struct pollfd client[] = {{fd, POLLIN, 0}, {layout[0], POLLIN, 0},
+                              {target_kbps ? audio : -1, POLLIN, 0}};
     unsigned char packet[8];
-    size_t used = 0;
+    uint64_t feedback;
+    size_t used = 0, received = 0;
     int mapped = 0;
     while (!stopping && waitpid(encoder, NULL, WNOHANG) == 0) {
-        int ready = poll(client, 2, 250);
+        int ready = poll(client, 3, 250);
         if (!ready)
             continue;
         if (ready < 0 && errno == EINTR)
@@ -85,6 +92,17 @@ static void session(int fd, int audio)
                 offset_x > desktop_w - remote_w || offset_y > desktop_h - remote_h)
                 break;
             mapped = 1;
+        }
+        if (client[2].revents) {
+            ssize_t n = recv(audio, (char *)&feedback + received, sizeof feedback - received, 0);
+            if (n <= 0) break;
+            received += n;
+            if (received == sizeof feedback) {
+                uint64_t delay = now_us() - be64toh(feedback);
+                if (delay < 30000000)
+                    send(layout[0], &delay, sizeof delay, MSG_DONTWAIT | MSG_NOSIGNAL);
+                received = 0;
+            }
         }
         if (!client[0].revents)
             continue;

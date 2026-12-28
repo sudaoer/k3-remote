@@ -106,8 +106,10 @@ def capture_drm():
                 *([] if graphical else ["--tty"])
             ], stdin=sp.DEVNULL, stdout=sink)
             sink.close()
-            encoder = sp.Popen(["sh", "-c", 'exec "$@" 3>&1 1>&2', "sh", "./k3-venc", size, fps, codec, *rates],
-                               stdin=source)
+            # 编码器的 fd 3 发送视频，fd 4 接收会话进程测得的采集至解码回执延迟。
+            encoder = sp.Popen(["sh", "-c", 'exec "$@" 4>&3 3>&1 1>&2', "sh",
+                                "./k3-venc", size, fps, codec, *rates],
+                               stdin=source, pass_fds=(3,))
             try:
                 refresh = time.monotonic() + 2
                 while not stopping:

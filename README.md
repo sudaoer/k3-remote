@@ -56,7 +56,7 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 ## 通过 Tailscale 连接
 
-在两端安装并连接 Tailscale，限制只有可信设备能访问板端 SSH 和 TCP 5733。在 Windows 的 `%USERPROFILE%\.ssh\config` 中为 K3 新增一个别名（例如 `k3-ts`），沿用原登录用户和密钥，`HostName` 填 K3 的 Tailscale 数字 IPv4。先用 `ssh k3-ts` 核实主机密钥和登录权限。程序将同一地址用于板端监听和客户端连接。用 `tailscale ping k3-ts` 检查路径时，请将 `k3-ts` 换成实际的 Tailscale 地址或设备名。
+在两端安装并连接 Tailscale，限制只有可信设备能访问板端 SSH 和 TCP 5733。在 Windows 的 `%USERPROFILE%\.ssh\config` 中为 K3 新增一个别名（例如 `k3-ts`），沿用原登录用户和密钥，`HostName` 填 K3 的 Tailscale 数字 IPv4。先用 `ssh k3-ts` 核实主机密钥和登录权限。程序将同一地址用于板端监听和客户端连接。用 `tailscale ping <板端的 Tailscale IPv4>` 检查直连或中继路径。
 
 在启动窗口勾选**广域网自适应**，或用 PowerShell 7 连接。
 
@@ -66,6 +66,8 @@ ssh k3 'sudo systemctl stop k3-remote'
 ```
 
 广域网模式支持 H.264、H.265、VP8 和 VP9。视频目标码率和上限可分别设置为 128～200000 kbps，0 表示自动。目标值按分辨率和帧率估算，1080p30 为 3000 kbps，1080p60 为 5000 kbps。只填上限时会相应限制自动目标，只填目标时上限默认为目标的 1.5 倍，最高 200000 kbps。上限用于编码器的码率控制，单个关键帧仍可能突发，需为音频和网络封装预留带宽。
+
+广域网模式下，Windows 在解码后经音频连接反向回送该帧的 64 位采集时间戳，每 50 ms 最多一次。K3 用同一时钟测量采集到回执的时长，根据相对近期最低值的额外延迟、TCP 已确认字节和发送积压调整编码目标及上限。连续拥塞时降低码率，必要时减少提交给 VPU 的帧数，恢复后逐步升至设定目标。虚拟屏的分辨率和刷新率保持不变。超过发送预算时，在编码前跳过采样，已编码帧仍按顺序发送。
 
 ## 声音
 

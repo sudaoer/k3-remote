@@ -14,6 +14,7 @@
 #include <sys/vb_api.h>
 #include <venc/venc_api.h>
 #include "mode.h"
+#include "qos.h"
 
 static atomic_int finished;
 
@@ -113,8 +114,13 @@ static void *send_stream(void *arg)
     return NULL;
 }
 
-static int encode(int width, int height)
+static int encode(int width, int height, int fps, VencRcAttr *wan)
 {
+    struct Qos qos = {.rate = fps, .fps = fps};
+    if (wan) {
+        qos.target = qos.kbps = wan->u32BitRate / 1000;
+        qos.maximum = wan->u32MaxBitRate / 1000;
+    }
     VideoFrameInfo frame = {.eFrameType = FRAME_TYPE_VENC, .eModId = MPP_ID_VENC};
     frame.stCommFrameInfo.u32Width = width;
     frame.stCommFrameInfo.u32Height = height;
@@ -128,15 +134,23 @@ static int encode(int width, int height)
     int status = 0;
     int ret = pthread_create(&sender, NULL, send_stream, &status);
     if (ret) return ret;
-    for (uint64_t i = 0;; ++i) {
+    for (uint64_t i = 0;;) {
         uint64_t captured;
         int fd = receive_frame(&captured);
         if (fd < 0) {
             ret = fd == -1 ? 0 : -1;
             break;
         }
-        frame.u32Idx = i;
         frame.stVFrame.u64PTS = be64toh(captured);
+        if (wan) {
+            ret = select_frame(&qos, wan, frame.stVFrame.u64PTS);
+            if (ret <= 0) {
+                close(fd);
+                if (ret < 0) break;
+                continue;
+            }
+        }
+        frame.u32Idx = i++;
         frame.stVFrame.u32Fd[0] = fd;
         // 同步提交返回后，VPU 已结束对该 DMA-BUF 的借用。
         ret = VENC_SendFrameSync(0, &frame);
@@ -201,7 +215,7 @@ int main(int argc, char **argv)
     if ((ret = VENC_CreateChn(0, &attr))) goto venc;
     if ((ret = VENC_EnableChn(0))) goto channel;
     if (codec != K3_MJPEG) ret = VENC_SetRateControl(0, &rc);
-    if (!ret) ret = encode(width, height);
+    if (!ret) ret = encode(width, height, fps, argc == 6 ? &rc : NULL);
     VENC_DisableChn(0);
 channel:
     VENC_DestroyChn(0);

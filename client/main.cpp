@@ -162,6 +162,7 @@ static bool handshake() {
 
 struct Decoder {
     Video video;
+    int64_t lastFeedback{};
     AVCodecContext *context{};
     AVPacket *packet = av_packet_alloc();
     AVFrame *decoded = av_frame_alloc();
@@ -209,6 +210,19 @@ struct Decoder {
             if (result < 0) return false;
         }
         frame.pts = decoded->pts;
+        if (wan) {
+            auto now = nowUs();
+            if (now - lastFeedback >= 50000) {
+                // 音频连接的反向通道由解码线程独占，键鼠事件不必与反馈拼包。
+                uint64_t stamp = _byteswap_uint64(frame.pts);
+                for (int i = 0; i < 8;) {
+                    int n = send(sound, reinterpret_cast<const char *>(&stamp) + i, 8 - i, 0);
+                    if (n <= 0) return false;
+                    i += n;
+                }
+                lastFeedback = now;
+            }
+        }
         frame.w = decoded->width;
         frame.h = decoded->height;
         if (frame.w <= 0 || frame.h <= 0 || frame.w > 8192 || frame.h > 8192) return false;

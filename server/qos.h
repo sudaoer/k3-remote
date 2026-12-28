@@ -1,0 +1,119 @@
+#pragma once
+
+#include <linux/tcp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+
+struct Qos {
+    int target, maximum, kbps;
+    int fps, rate, credit;
+    int skipped, healthy, congested;
+    uint64_t start, acked, cooldown;
+    uint64_t best, recent, epoch, delay;
+};
+
+// 每 250 ms 统计一次。持续拥塞时缩减预算，健康回执连续出现后再逐步恢复。
+static int adapt(struct Qos *q, VencRcAttr *rc, uint64_t now, const struct tcp_info *info)
+{
+    int delivered = (info->tcpi_bytes_acked - q->acked) * 8000 / (now - q->start);
+    // 降帧后每帧可分配的字节数增加，相应留出一个帧周期的传输时间。
+    int extra = q->delay ? (int)((q->delay - q->best) / 1000) : 0;
+    extra -= 1000 / q->rate - 1000 / q->fps;
+    if (extra < 0) extra = 0;
+    int next = q->kbps;
+    int blocked = q->skipped > q->rate / 10;
+    if (extra > 25 || blocked || (extra >= 12 && q->skipped >= 2)) {
+        q->healthy = 0;
+        ++q->congested;
+        if (now >= q->cooldown && (extra >= 100 || blocked || q->congested >= 2)) {
+            next = q->kbps * (extra >= 100 ? 60 : 80) / 100;
+            // 排空旧数据时，确认速度可能已经超过新目标，避免因旧回执连续降档。
+            if (delivered && next > delivered * 85 / 100) next = delivered * 85 / 100;
+            if (next < delivered * 70 / 100) next = delivered * 70 / 100;
+            if (next > q->kbps) next = q->kbps;
+            if (next < q->kbps / 2) next = q->kbps / 2;
+            if (next < 128) next = 128;
+            q->cooldown = now + 500000;
+            q->congested = 0;
+        }
+    } else {
+        q->congested = 0;
+        if (q->delay && extra < 12 && now >= q->cooldown) ++q->healthy;
+        else q->healthy = 0;
+        if (q->healthy >= 3) {
+            next += next / 8 + 75;
+            if (next > q->target) next = q->target;
+            q->healthy = 0;
+        }
+    }
+    int rate = q->fps;
+    if (next * 5 < q->target) rate = (q->fps + 3) / 4;
+    else if (next * 2 < q->target) rate = (q->fps + 1) / 2;
+    if (rate != q->rate) {
+        int ret = VENC_SetFrameRate(0, rate);
+        if (ret) return ret;
+        q->rate = rate;
+        q->credit = 0;
+    }
+    if (next != q->kbps) {
+        rc->u32BitRate = next * 1000;
+        rc->u32MaxBitRate = (uint64_t)q->maximum * next / q->target * 1000;
+        int ret = VENC_SetRateControl(0, rc);
+        if (ret) return ret;
+        q->kbps = next;
+        fprintf(stderr, "视频 %d kbps %d fps，确认 %d kbps，额外延迟 %d ms，积压跳帧 %d\n",
+                next, rate, delivered, extra, q->skipped);
+    }
+    q->skipped = 0;
+    q->delay = 0;
+    q->start = now;
+    q->acked = info->tcpi_bytes_acked;
+    return 0;
+}
+
+// 只在提交给 VPU 之前跳帧，已编码的参考帧仍按顺序完整发送。
+static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now)
+{
+    struct tcp_info info = {0};
+    socklen_t size = sizeof info;
+    if (getsockopt(3, IPPROTO_TCP, TCP_INFO, &info, &size)) return -errno;
+    if (!q->start) {
+        q->epoch = now;
+        q->start = now;
+        q->acked = info.tcpi_bytes_acked;
+    }
+    if (now - q->epoch >= 5000000) {
+        // 保留最近一至两个窗口的最低延迟，使直连和中继切换后能重新建立基线。
+        q->best = q->recent;
+        q->recent = 0;
+        q->epoch = now;
+    }
+    uint64_t delay;
+    while (recv(4, &delay, sizeof delay, MSG_DONTWAIT) == sizeof delay) {
+        // 同一窗口用最快的回执排除单个大帧的影响。
+        if (!q->best || delay < q->best) q->best = delay;
+        if (!q->recent || delay < q->recent) q->recent = delay;
+        if (!q->delay || delay < q->delay) q->delay = delay;
+    }
+    if (now - q->start >= 250000) {
+        int ret = adapt(q, rc, now, &info);
+        if (ret) return ret;
+    }
+    q->credit += q->rate;
+    if (q->credit < q->fps) return 0;
+    q->credit -= q->fps;
+    // 本地 TCP 可能已经把数据送入路由器的队列，同时限制未发送和未确认的字节数。
+    int outstanding;
+    if (ioctl(3, TIOCOUTQ, &outstanding)) return -errno;
+    int margin = 2000000 / q->rate;
+    if (margin > 80000) margin = 80000;
+    if (margin < 25000) margin = 25000;
+    uint64_t flight = (uint64_t)q->kbps * (info.tcpi_min_rtt + (uint64_t)margin) / 8000;
+    flight += 2 * info.tcpi_snd_mss;
+    if ((uint64_t)info.tcpi_notsent_bytes * 8 > (unsigned)q->kbps * 20 ||
+        (uint64_t)outstanding > flight) {
+        ++q->skipped;
+        return 0;
+    }
+    return 1;
+}
