@@ -3,12 +3,14 @@ import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess as sp
 import sys
 import time
 import threading
 
-from audio import stream_audio
+from audio import send_packet, stream_audio
+from k3_cursor import cursor_session
 
 resolution, fps, codec, *rates = sys.argv[1:]
 stopping = False
@@ -45,7 +47,9 @@ def seat():
     command = prefix + ["env", "XDG_RUNTIME_DIR=/run/user/" + uid, "WAYLAND_DISPLAY=wayland-0"]
     if sp.run(command + ["wlr-randr"], stdout=sp.DEVNULL, timeout=3).returncode:
         return None
-    return pid, command
+    cursor = Path(os.environ["XDG_RUNTIME_DIR"]) / "k3-remote.cursor"
+    independent = uid == str(os.getuid()) and cursor.is_file() and cursor.read_text() == session
+    return pid, command, independent
 
 
 def output(command, op):
@@ -58,6 +62,11 @@ def tty_size():
     fb = next(f for f in Path("/sys/class/graphics").glob("fb[0-9]*")
               if (f / "name").read_text().strip() == "vkmsdrmfb")
     return (fb / "virtual_size").read_text().strip().replace(",", "x")
+
+
+def send_cursor(data):
+    if not stopping:
+        send_packet(media, struct.pack(">QQH", 0, len(data), 0) + data)
 
 
 def capture_drm():
@@ -93,11 +102,13 @@ def capture_drm():
         previous = terminal.read_text()
         configure()
         graphical = active is not None
+        session = active
+        cursor_active = graphical and session[2]
         size = resolution if graphical else tty_size()
         source, sink = socket.socketpair(type=socket.SOCK_SEQPACKET)
         sink.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         # 仅 DRM 读取进程需要 GETFB2 权限。
-        with source, sink:
+        with source, sink, cursor_session(cursor_active, send_cursor if rates else None) as cursor:
             reader = sp.Popen([
                 "sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                 "-p", f"User={os.getuid()}", "-p", "SupplementaryGroups=video",
@@ -120,9 +131,15 @@ def capture_drm():
                         break
                     if reader.poll() is not None or encoder.poll() is not None:
                         return
+                    if cursor and not cursor.is_alive():
+                        if seat() == session:
+                            return
+                        active = None
+                        resume = True
+                        break
                     if time.monotonic() >= refresh:
                         configure()
-                        if (active is not None) != graphical:
+                        if active != session:
                             break
                         refresh = time.monotonic() + 2
             finally:
@@ -144,7 +161,10 @@ os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
 mode_file = Path(os.environ["XDG_RUNTIME_DIR"]) / "k3-remote.mode"
 pending = mode_file.with_suffix(".mode.tmp")
 done = threading.Event()
-audio = threading.Thread(target=stream_audio, args=(socket.socket(fileno=4), done, bool(rates)))
+media = socket.socket(fileno=4)
+if rates:
+    media.settimeout(3)
+audio = threading.Thread(target=stream_audio, args=(media, done, bool(rates)))
 audio.start()
 try:
     with pending.open("w") as mode:
@@ -158,3 +178,4 @@ finally:
     done.set()
     mode_file.unlink(missing_ok=True)
     audio.join()
+    media.close()

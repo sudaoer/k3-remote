@@ -8,6 +8,21 @@ import time
 
 SINK = "k3_remote"
 ERRORS = (OSError, sp.SubprocessError, ValueError)
+send_lock = threading.Lock()
+
+
+def send_packet(conn, data):
+    # 音频和光标从两个线程写入同一条 TCP 连接，保持各自完整的消息边界。
+    with send_lock:
+        try:
+            conn.sendall(data)
+        except OSError:
+            # 部分写入后不能继续复用这条字节流。
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            raise
 
 
 def query(*args):
@@ -151,7 +166,7 @@ def record(conn, pipe, opus):
                 zeros = zeros + 1 if data == silence else 0
                 if zeros > 10:
                     continue
-                conn.sendall(opus.packet(data, pts))
+                send_packet(conn, opus.packet(data, pts))
             else:
                 conn.sendall(struct.pack(">QQ", pts, now) + data)
     except OSError:
@@ -188,4 +203,3 @@ def stream_audio(conn, done, wan=False):
                         worker.join()
     finally:
         route.close()
-        conn.close()

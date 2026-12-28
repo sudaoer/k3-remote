@@ -1,10 +1,11 @@
-param([string]$Board = 'k3')
+param([string]$Board = 'k3', [switch]$LocalCursor)
 $ErrorActionPreference = 'Stop'
 
 $files = @(
     "$PSScriptRoot/server/output.py"
     "$PSScriptRoot/server/capture.py"
     "$PSScriptRoot/server/audio.py"
+    "$PSScriptRoot/server/k3_cursor.py"
     "$PSScriptRoot/kernel/load-vkms.sh"
 )
 foreach ($name in 'k3-remote', 'k3-drm', 'k3-venc', 'drm_shmem_helper.ko', 'vkms.ko') {
@@ -21,6 +22,7 @@ if ($LASTEXITCODE) {
     ssh $Board "rm -f $stage/* && rmdir $stage"
     throw '上传板端文件失败'
 }
-Get-Content -Raw -LiteralPath "$PSScriptRoot/deploy.sh" | ssh $Board "tr -d '\r' | sh -s -- install $stage"
+$cursor = if ($LocalCursor) { 'local' } else { 'composited' }
+Get-Content -Raw -LiteralPath "$PSScriptRoot/deploy.sh" | ssh $Board "tr -d '\r' | sh -s -- install $stage $cursor"
 if ($LASTEXITCODE) { throw '部署 K3 Remote 失败' }
 Write-Host '已部署 K3 Remote。用户桌面配置在下次登录时生效，首次安装或更新内核模块后请重启板子。'

@@ -103,6 +103,7 @@ static bool receiveAll(SOCKET socket, void *buffer, int size) {
     return true;
 }
 
+static bool receiveCursor(SOCKET socket, uint64_t bytes);
 #include "audio.h"
 #include "udp_video.h"
 
@@ -360,6 +361,8 @@ static RECT frameRect(const RECT &client, int sourceW, int sourceH) {
     return {x, y, x + w, y + h};
 }
 
+#include "cursor.h"
+
 static bool confineMouse(HWND window) {
     RECT r;
     if (!GetClientRect(window, &r) || IsRectEmpty(&r)) return false;
@@ -375,6 +378,7 @@ static void releaseInput(HWND window) {
     ClipCursor(nullptr);
     if (GetCapture() == window) ReleaseCapture();
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    remoteCursor.update(window);
     wheelDelta = 0;
     for (int i = 0; i < 256; ++i) if (keys[i]) event(window, 3, keys[i] = false, i);
     for (int i = 1; i <= 3; ++i) if (buttons[i]) event(window, 2, buttons[i] = false, i);
@@ -388,7 +392,7 @@ static void captureInput(HWND window) {
     captured = window;
     SetCapture(window);
     if (GetCapture() != window || !confineMouse(window)) releaseInput(window);
-    else SetCursor(nullptr);
+    else remoteCursor.update(window);
 }
 
 struct WindowShape {
@@ -632,9 +636,12 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case cursorChanged:
+        remoteCursor.refresh(window);
+        return 0;
     case WM_SETCURSOR:
         if (captured != window) break;
-        SetCursor(nullptr);
+        SetCursor(remoteCursor.local);
         return TRUE;
     case WM_SIZE:
         // Windows 贴靠最大化时可能直接调整窗口，跳过 SC_MAXIMIZE。
@@ -646,15 +653,18 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOVE:
         layoutBar(window);
         if (captured == window && (IsIconic(window) || !confineMouse(window))) releaseInput(window);
+        if (msg == WM_SIZE) remoteCursor.update(window);
         break;
     case WM_KILLFOCUS:
         releasedChord = fullscreenKey = false;
         [[fallthrough]];
-    case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_DESTROY:
+    case WM_CAPTURECHANGED: case WM_CANCELMODE:
         releaseInput(window);
         break;
-    case WM_CLOSE: case streamEnd:
+    case WM_CLOSE: case streamEnd: case WM_DESTROY:
+        remoteCursor.close();
         releaseInput(window);
+        if (msg == WM_DESTROY) break;
         PostQuitMessage(msg == streamEnd);
         return 0;
     }
@@ -692,6 +702,7 @@ static int display(bool startFullscreen, const wchar_t *board, std::thread &read
     setOriginalSize(window);
     ShowWindow(window, SW_SHOW);
     if (startFullscreen) toggleFullscreen(window);
+    remoteCursor.refresh(window, true);
     reader = std::thread([window] {
         Frame frame;
         while (decoder->readFrame(frame)) {

@@ -154,6 +154,10 @@ static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs, bool 
         const BYTE *pcm = packet.data;
         if (wan) {
             int length = (packet.data[0] << 8) | packet.data[1];
+            if (!pts && !length) {
+                if (!receiveCursor(socket, _byteswap_uint64(packet.sent))) return;
+                continue;
+            }
             if (!opus.read(socket, length, pts, _byteswap_uint64(packet.sent)) || closing) return;
             // 远程会话切换可能暂时撤销音频端点。持续解码，只在有新包时重试输出。
             if (retryAt && nowUs() < retryAt) continue;

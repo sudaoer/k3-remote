@@ -44,7 +44,15 @@ if [ "$1" = install ]; then
     esac
     stage="$HOME/$2"
     test -d "$stage" && test ! -L "$stage" || exit 1
-    trap '(cd "$stage" && rm -f $programs $modules $scripts); rmdir "$stage"' EXIT
+    trap '(cd "$stage" && rm -f $programs $modules $scripts k3_cursor.py); rmdir "$stage"' EXIT
+fi
+
+if [ ! -L "$app/k3_cursor.py" ] && { [ ! -e "$app/k3_cursor.py" ] ||
+        grep -Fxq '# K3-Remote' "$app/k3_cursor.py"; }; then
+    scripts="$scripts k3_cursor.py"
+elif [ "$1" = install ]; then
+    echo "$app/k3_cursor.py 已被占用" >&2
+    exit 1
 fi
 
 for path in "$dir" "$dir/session" "$dir/session/lxqt-session" "$dir/labwc.env" "$unit" "$app"; do
@@ -82,6 +90,7 @@ if [ "$1" = uninstall ]; then
                 rm -f $programs $scripts
                 if [ -d __pycache__ ] && [ ! -L __pycache__ ]; then
                     rm -f __pycache__/audio.cpython-*.pyc
+                    if [ ! -e k3_cursor.py ]; then rm -f __pycache__/k3_cursor.cpython-*.pyc; fi
                     rmdir --ignore-fail-on-non-empty __pycache__
                 fi
             fi
@@ -160,6 +169,9 @@ mv -f $programs $scripts $modules "$app/"
 sudo -n tee "$dir/session/lxqt-session" >/dev/null <<'SESSION'
 #!/bin/sh
 export PATH="${PATH#/usr/local/lib/k3-remote/session:}"
+if [ "${WLR_NO_HARDWARE_CURSORS:-1}" = 0 ] && [ -n "${XDG_SESSION_ID:-}" ]; then
+    printf '%s' "$XDG_SESSION_ID" > "$XDG_RUNTIME_DIR/k3-remote.cursor"
+fi
 if [ -f "$XDG_RUNTIME_DIR/k3-remote.mode" ]; then
     timeout -k 1 6 python3 "$HOME/k3-remote/output.py" session ||
         echo "K3 远程桌面未能确认显示模式，继续启动 LXQt" >&2
@@ -167,6 +179,7 @@ fi
 exec /usr/bin/lxqt-session "$@"
 SESSION
 sudo -n chmod 755 "$dir/session/lxqt-session"
+if [ "${3:-}" = local ]; then cursor=WLR_NO_HARDWARE_CURSORS=0; fi
 printf '%s\n' "$devices" "$gpu" "$cursor" 'PATH=/usr/local/lib/k3-remote/session:$PATH' |
     sudo -n tee "$dir/labwc.env" >/dev/null
 mkdir -p "$(dirname "$envfile")"
