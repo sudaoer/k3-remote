@@ -139,7 +139,7 @@ os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
 mode_file = Path(os.environ["XDG_RUNTIME_DIR"]) / "k3-remote.mode"
 pending = mode_file.with_suffix(".mode.tmp")
 done = threading.Event()
-audio = threading.Thread(target=stream_audio, args=(socket.socket(fileno=4), done))
+audio = threading.Thread(target=stream_audio, args=(socket.socket(fileno=4), done, bool(rates)))
 audio.start()
 try:
     with pending.open("w") as mode:

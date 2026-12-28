@@ -27,6 +27,7 @@ extern "C" {
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
 static SOCKET sound = INVALID_SOCKET;
+static bool wan;
 static int64_t audioDelayUs;
 
 static int64_t nowUs() {
@@ -73,11 +74,15 @@ static constexpr UINT originalSize = 0x1100;
 static bool fullscreen;
 
 static thread_local const std::atomic_bool *startupCancel;
+static std::atomic_bool closing;
 
 static bool waitSocket(SOCKET socket, short events) {
     WSAPOLLFD fd{socket, events, 0};
     auto deadline = GetTickCount64() + 10000;
-    while (!*startupCancel && GetTickCount64() < deadline) {
+    // 静音期间音频连接可以一直空闲，退出时仍要唤醒接收线程。
+    bool idleAudio = socket == sound && events == POLLRDNORM;
+    while (!closing && (!startupCancel || !*startupCancel) &&
+           (idleAudio || GetTickCount64() < deadline)) {
         int result = WSAPoll(&fd, 1, 100);
         if (result) return result > 0 && (fd.revents & events);
     }
@@ -87,7 +92,7 @@ static bool waitSocket(SOCKET socket, short events) {
 static bool receiveAll(SOCKET socket, void *buffer, int size) {
     auto data = static_cast<char *>(buffer);
     while (size > 0) {
-        if (startupCancel && !waitSocket(socket, POLLRDNORM)) return false;
+        if ((startupCancel || wan) && !waitSocket(socket, POLLRDNORM)) return false;
         int n = recv(socket, data, size, 0);
         if (n <= 0) return false;
         data += n;
@@ -133,7 +138,9 @@ static bool handshake() {
     setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
     uint64_t stamp;
     Byte hdr[10];
-    if (!receiveAll(conn, hdr, sizeof hdr) || memcmp(hdr, "K3R4", 4)) return false;
+    if (!receiveAll(conn, hdr, sizeof hdr)) return false;
+    wan = !memcmp(hdr, "K3R5", 4);
+    if (!wan && memcmp(hdr, "K3R4", 4)) return false;
     width = hdr[4] * 256 + hdr[5];
     height = hdr[6] * 256 + hdr[7];
     fps = hdr[8];
@@ -745,12 +752,13 @@ int wmain(int argc, wchar_t **argv) {
         if (!result) printf("已解码 %s %d x %d，%zu 字节。\n",
                             avcodec_get_name(codecId), frame.w, frame.h, frame.pixels.size());
     } else {
-        audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs));
+        audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs), wan);
         result = display(settings.fullscreen, gui ? settings.board.c_str() : argv[1], reader);
     }
+    closing = true;
+    shutdown(conn, SD_BOTH);
     shutdown(sound, SD_BOTH);
     if (audio.joinable()) audio.join();
-    shutdown(conn, SD_BOTH);
     if (reader.joinable()) reader.join();
     closeStreams();
     WSACleanup();

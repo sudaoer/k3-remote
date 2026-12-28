@@ -1,4 +1,5 @@
 import os
+import socket
 import struct
 import subprocess as sp
 import sys
@@ -104,23 +105,63 @@ class AudioRoute:
         self.unmute.clear()
 
 
-def record(conn, pipe):
+class OpusEncoder:
+    def __init__(self):
+        import ctypes
+
+        self.lib = lib = ctypes.CDLL("libopus.so.0")
+        self.state = ctypes.create_string_buffer(lib.opus_encoder_get_size(2))
+        self.buffer = ctypes.create_string_buffer(1275)
+        self.previous = 0
+        lookahead = ctypes.c_int()
+        # libopus 的 OPUS_APPLICATION_RESTRICTED_LOWDELAY、SET_BITRATE 和 GET_LOOKAHEAD。
+        if (lib.opus_encoder_init(self.state, 48000, 2, 2051) or
+                lib.opus_encoder_ctl(self.state, 4002, 96000) or
+                lib.opus_encoder_ctl(self.state, 4027, ctypes.byref(lookahead))):
+            raise RuntimeError("无法初始化 Opus 编码器")
+        self.delay = lookahead.value * 1000 // 48
+
+    def packet(self, data, pts):
+        # 持续静音停发后，编解码器从相同的状态恢复。
+        if self.previous and not 0 < pts - self.previous <= 15000:
+            if self.lib.opus_encoder_ctl(self.state, 4028):  # OPUS_RESET_STATE
+                raise RuntimeError("无法重置 Opus 编码器")
+        self.previous = pts
+        size = self.lib.opus_encode(self.state, data, 480, self.buffer, len(self.buffer))
+        if size <= 0:
+            raise RuntimeError(f"Opus 编码失败，错误码 {size}")
+        sent = time.monotonic_ns() // 1000
+        return struct.pack(">QQH", pts - self.delay, sent, size) + self.buffer[:size]
+
+
+def record(conn, pipe, opus):
     pts = 0
+    period = 10000 if opus else 5000
+    size = period * 48 * 4 // 1000
+    silence = bytes(size)
+    zeros = 0
     try:
-        while len(data := pipe.read(960)) == 960:
+        while len(data := pipe.read(size)) == size:
             now = time.monotonic_ns() // 1000
-            # 每包 240 个采样帧。按样本数推进，避免把进程调度抖动带入时间戳。
-            pts += 5000
+            # 按样本数推进，避免把进程调度抖动带入时间戳。
+            pts += period
             if not now - 25000 <= pts <= now:
-                pts = now - 5000
-            conn.sendall(struct.pack(">QQ", pts, now) + data)
+                pts = now - period
+            if opus:
+                zeros = zeros + 1 if data == silence else 0
+                if zeros > 10:
+                    continue
+                conn.sendall(opus.packet(data, pts))
+            else:
+                conn.sendall(struct.pack(">QQ", pts, now) + data)
     except OSError:
         return
 
 
-def stream_audio(conn, done):
+def stream_audio(conn, done, wan=False):
     route = AudioRoute()
     try:
+        opus = OpusEncoder() if wan else None
         while not done.is_set():
             if not os.path.exists(os.environ["XDG_RUNTIME_DIR"] + "/pulse/native") or not route.update():
                 done.wait(1)
@@ -128,7 +169,7 @@ def stream_audio(conn, done):
             with sp.Popen(["parec", "--device=" + SINK + ".monitor", "--raw", "--format=s16le",
                            "--rate=48000", "--channels=2", "--latency-msec=5"],
                           stdout=sp.PIPE) as proc:
-                worker = threading.Thread(target=record, args=(conn, proc.stdout))
+                worker = threading.Thread(target=record, args=(conn, proc.stdout, opus))
                 worker.start()
                 try:
                     while not done.wait(1):
@@ -136,7 +177,15 @@ def stream_audio(conn, done):
                             break
                 finally:
                     proc.terminate()
-                    worker.join()
+                    # PipeWire 中断与网络阻塞同时发生时，仍能响应会话退出。
+                    while worker.is_alive() and not done.is_set():
+                        worker.join(.1)
+                    if worker.is_alive():
+                        try:
+                            conn.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                        worker.join()
     finally:
         route.close()
         conn.close()

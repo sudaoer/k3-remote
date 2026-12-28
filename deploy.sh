@@ -126,9 +126,10 @@ for file in $programs $modules $scripts; do
         cp "$app/$file" .
     fi
 done
-if ! command -v wlr-randr >/dev/null || ! command -v pactl >/dev/null || ! command -v parec >/dev/null; then
+if ! command -v wlr-randr >/dev/null || ! command -v pactl >/dev/null || ! command -v parec >/dev/null ||
+   ! python3 -c 'import ctypes; ctypes.CDLL("libopus.so.0")' 2>/dev/null; then
     sudo -n apt-get update </dev/null
-    sudo -n apt-get install -y --no-install-recommends --no-upgrade --no-remove wlr-randr pulseaudio-utils </dev/null
+    sudo -n apt-get install -y --no-install-recommends --no-upgrade --no-remove wlr-randr pulseaudio-utils libopus0 </dev/null
 fi
 sudo -n install -d -m 755 "$dir" "$dir/session"
 sudo -n install -m 644 $modules "$dir/"

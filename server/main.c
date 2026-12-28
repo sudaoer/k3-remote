@@ -39,7 +39,7 @@ static void stream(int fd, int layout, int audio)
 
 static void session(int fd, int audio)
 {
-    unsigned char header[18] = {'K','3','R','4', width >> 8, width & 255,
+    unsigned char header[18] = {'K','3','R',target_kbps ? '5' : '4', width >> 8, width & 255,
                                 height >> 8, height & 255, fps, parse_codec(codec)};
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
