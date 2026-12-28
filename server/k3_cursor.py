@@ -1,16 +1,54 @@
 # K3-Remote
-"""独立光标采集和软件光标锁。"""
+"""监视应用指针锁定、采集独立光标和控制软件光标合成。"""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from itertools import count
 import mmap
 import os
+import select
 import socket
 import struct
 import sys
 import threading
 import time
+
+
+@contextmanager
+def pointer_session(pid: int | None, send: Callable[[bytes], None]) -> Iterator[Callable[[], bool]]:
+    locked = False
+
+    def update(state: bool) -> None:
+        nonlocal locked
+        if locked != state:
+            locked = state
+            send(b"\3" if locked else b"\4")
+
+    def wait() -> bool:
+        if not select.select([conn], [], [], .1)[0]:
+            return True
+        state = conn.recv(1)
+        update(state == b"\1")
+        return bool(state)
+
+    def idle() -> bool:
+        time.sleep(.1)
+        return True
+
+    if pid is None:
+        yield idle
+        return
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(2)
+        try:
+            conn.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], f"k3-remote.pointer-{pid}"))
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+            yield idle
+            return
+        try:
+            yield wait
+        finally:
+            update(False)
 
 
 def words(*args: int) -> bytes:

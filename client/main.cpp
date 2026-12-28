@@ -323,17 +323,44 @@ static bool sendInput(HWND window, const InputPacket &data) {
 }
 
 static void event(HWND window, Byte type, bool down, int x, int y = 0) {
-    InputPacket data{type, Byte(down), Byte(x >> 8), Byte(x), Byte(y >> 8), Byte(y), 0, 0};
+    auto packet = [=](int a, int b) {
+        return InputPacket{type, Byte(down), Byte(a >> 8), Byte(a), Byte(b >> 8), Byte(b), 0, 0};
+    };
+    auto data = packet(x, y);
     if (inputFailed) return;
     if (pendingInput.empty() && (sendInput(window, data) || inputFailed)) return;
-    // 只合并队尾尚未写出任何字节的相邻移动，保留按键和点击前的坐标。
-    if (type == 1 && !pendingInput.empty() && pendingInput.back()[0] == 1 &&
-        (pendingInput.size() > 1 || !inputOffset)) {
-        pendingInput.back() = data;
-    } else if (pendingInput.size() >= 256) {
+    // 只合并尚未开始发送的相邻移动。绝对坐标取最新值，相对位移累加。
+    if (!pendingInput.empty() && (pendingInput.size() > 1 || !inputOffset)) {
+        auto &tail = pendingInput.back();
+        if (type == 1 && tail[0] == 1) {
+            tail = data;
+            return;
+        }
+        if (type == 4 && tail[0] == 4) {
+            x += int16_t(tail[2] * 256 + tail[3]);
+            y += int16_t(tail[4] * 256 + tail[5]);
+            if (x == int16_t(x) && y == int16_t(y)) {
+                tail = packet(x, y);
+                return;
+            }
+        }
+    }
+    if (pendingInput.size() >= 256) {
         failInput(window);
     } else {
         pendingInput.push_back(data);
+    }
+}
+
+static void relativeMotion(HWND window, const RAWMOUSE &mouse) {
+    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) return;
+    LONG dx = mouse.lLastX, dy = mouse.lLastY;
+    while ((dx || dy) && !inputFailed) {
+        int x = std::clamp<LONG>(dx, INT16_MIN, INT16_MAX);
+        int y = std::clamp<LONG>(dy, INT16_MIN, INT16_MAX);
+        event(window, 4, false, x, y);
+        dx -= x;
+        dy -= y;
     }
 }
 
@@ -392,20 +419,40 @@ static RECT frameRect(const RECT &client, int sourceW, int sourceH) {
     return {x, y, x + w, y + h};
 }
 
+static bool confineMouse(HWND window);
+static void releaseInput(HWND window);
 #include "cursor.h"
+
+static bool rawMouse(HWND target) {
+    static HWND registered;
+    if (registered == target) return true;
+    RAWINPUTDEVICE mouse{1, 2, target ? 0u : RIDEV_REMOVE, target};
+    if (!RegisterRawInputDevices(&mouse, 1, sizeof mouse)) return false;
+    registered = target;
+    return true;
+}
 
 static bool confineMouse(HWND window) {
     RECT r;
     if (!GetClientRect(window, &r) || IsRectEmpty(&r)) return false;
     r = frameRect(r, width, height);
     MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&r), 2);
-    return ClipCursor(&r);
+    if (remoteCursor.shown.locked) {
+        POINT p;
+        if (!GetCursorPos(&p)) return false;
+        r.left = std::clamp(p.x, r.left, r.right - 1);
+        r.top = std::clamp(p.y, r.top, r.bottom - 1);
+        r.right = r.left + 1;
+        r.bottom = r.top + 1;
+    }
+    return rawMouse(remoteCursor.shown.locked ? window : nullptr) && ClipCursor(&r);
 }
 
 static void releaseInput(HWND window) {
     if (captured != window) return;
     captured = nullptr;
     UnhookWindowsHookEx(keyboardHook);
+    rawMouse(nullptr);
     ClipCursor(nullptr);
     if (GetCapture() == window) ReleaseCapture();
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -633,22 +680,35 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         if (key && keys[key] != down) event(window, 3, keys[key] = down, key);
         return 0;
     }
+    case WM_INPUT: {
+        if (captured == window && remoteCursor.shown.locked && GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT) {
+            RAWINPUT raw{};
+            UINT size = sizeof raw;
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size,
+                                sizeof(RAWINPUTHEADER)) == sizeof raw && raw.header.dwType == RIM_TYPEMOUSE)
+                relativeMotion(window, raw.data.mouse);
+        }
+        break;
+    }
     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: {
         bool down = msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN;
+        if (msg == WM_MOUSEMOVE && captured == window && remoteCursor.shown.locked) return 0;
         if (fullscreen && msg == WM_MOUSEMOVE && !buttons[1] && !buttons[2] && !buttons[3] &&
             revealBar(window, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return 0;
         if (!captured && down) captureInput(window);
         if (captured != window) return 0;
-        RECT r;
-        GetClientRect(window, &r);
-        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (IsRectEmpty(&r)) return 0;
-        r = frameRect(r, width, height);
-        int w = r.right - r.left, h = r.bottom - r.top;
-        event(window, 1, false,
-              MulDiv(std::clamp<int>(p.x - r.left, 0, w-1), width-1, std::max(1, w-1)),
-              MulDiv(std::clamp<int>(p.y - r.top, 0, h-1), height-1, std::max(1, h-1)));
+        if (!remoteCursor.shown.locked) {
+            RECT r;
+            GetClientRect(window, &r);
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (IsRectEmpty(&r)) return 0;
+            r = frameRect(r, width, height);
+            int w = r.right - r.left, h = r.bottom - r.top;
+            event(window, 1, false,
+                  MulDiv(std::clamp<int>(p.x - r.left, 0, w-1), width-1, std::max(1, w-1)),
+                  MulDiv(std::clamp<int>(p.y - r.top, 0, h-1), height-1, std::max(1, h-1)));
+        }
         if (msg != WM_MOUSEMOVE) {
             int button = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ? 1 :
                          msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP ? 2 : 3;
@@ -856,8 +916,14 @@ int wmain(int argc, wchar_t **argv) {
         if (!result) printf("已解码 %s %d x %d，%zu 字节。\n",
                             avcodec_get_name(codecId), frame.w, frame.h, frame.pixels.size());
     } else {
-        audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs), wan);
-        if (datagram != INVALID_SOCKET) cursors = std::thread(receiveCursors, sound);
+        audio = std::thread([] {
+            playAudio(sound, videoClock.offsetUs, wan);
+            if (datagram == INVALID_SOCKET) remoteCursor.unlock();
+        });
+        if (datagram != INVALID_SOCKET) cursors = std::thread([] {
+            receiveCursors(sound);
+            remoteCursor.unlock();
+        });
         result = display(settings.fullscreen, gui ? settings.board.c_str() : argv[1], reader);
     }
     closing = true;

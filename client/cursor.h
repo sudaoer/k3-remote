@@ -104,6 +104,7 @@ struct RemoteCursor {
     struct State {
         std::shared_ptr<const CursorImage> image;
         std::optional<POINT> pos;
+        bool locked{};
     } latest, shown;
     std::mutex lock;
     HWND host{};
@@ -111,21 +112,33 @@ struct RemoteCursor {
     HCURSOR local{};
     CursorLayer layer;
 
+    void notify() {
+        if (host && !posted) posted = PostMessageW(host, cursorChanged, 0, 0) != FALSE;
+    }
+
+    void unlock() {
+        std::lock_guard guard(lock);
+        if (!latest.locked) return;
+        latest.locked = false;
+        notify();
+    }
+
     void update(HWND window) {
         if (host != window) return;
         RECT client{};
         GetClientRect(window, &client);
         RECT r = frameRect(client, width, height);
         const auto &s = shown.image;
-        if (!s || captured == window || !shown.pos || IsRectEmpty(&client) || IsIconic(window))
+        if (!s || shown.locked || captured == window || !shown.pos || IsRectEmpty(&client) || IsIconic(window))
             layer.hide();
         else if (!layer.show(window, s, *shown.pos, r))
             layer = {};
         HCURSOR previous = local;
         local = nullptr;
         if (captured == window) {
-            if (s) local = s->create(std::clamp(MulDiv(s->w, r.right-r.left, width), 1, 512),
-                                    std::clamp(MulDiv(s->h, r.bottom-r.top, height), 1, 512));
+            if (s && !shown.locked)
+                local = s->create(std::clamp(MulDiv(s->w, r.right-r.left, width), 1, 512),
+                                  std::clamp(MulDiv(s->h, r.bottom-r.top, height), 1, 512));
             SetCursor(local);
         }
         if (previous) DestroyCursor(previous);
@@ -144,8 +157,10 @@ struct RemoteCursor {
             state = latest;
         }
         bool changed = state.image != shown.image;
+        bool modeChanged = state.locked != shown.locked;
         shown = std::move(state);
-        if (changed || captured != window) update(window);
+        if (modeChanged && captured == window && !confineMouse(window)) releaseInput(window);
+        else if (changed || modeChanged || captured != window) update(window);
     }
 
     void close() {
@@ -171,7 +186,7 @@ static bool receiveCursor(SOCKET socket, uint64_t bytes) {
         return false;
     std::shared_ptr<CursorImage> shape;
     POINT pos{};
-    if (type == 0) {
+    if (type == 0 || type == 3 || type == 4) {
         if (bytes != 1) return false;
     } else if (type == 1) {
         uint16_t a[4];
@@ -190,10 +205,13 @@ static bool receiveCursor(SOCKET socket, uint64_t bytes) {
     auto &cursor = remoteCursor;
     std::lock_guard guard(cursor.lock);
     if (cursor.stopped) return true;
-    if (type == 2) cursor.latest.pos = pos;
+    if (type == 3 || type == 4) cursor.latest.locked = type == 3;
+    else if (type == 2) cursor.latest.pos = pos;
     else if (type == 1) cursor.latest.image = std::move(shape);
-    else cursor.latest = {};
-    if (cursor.host && !cursor.posted)
-        cursor.posted = PostMessageW(cursor.host, cursorChanged, 0, 0) != FALSE;
+    else {
+        cursor.latest.image.reset();
+        cursor.latest.pos.reset();
+    }
+    cursor.notify();
     return true;
 }

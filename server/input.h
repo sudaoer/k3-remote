@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/uinput.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -82,6 +83,8 @@ static int input_open(void)
         ioctl(mouse_fd, UI_SET_KEYBIT, BTN_MIDDLE) < 0 ||
         ioctl(mouse_fd, UI_SET_KEYBIT, BTN_RIGHT) < 0 ||
         ioctl(mouse_fd, UI_SET_EVBIT, EV_REL) < 0 ||
+        ioctl(mouse_fd, UI_SET_RELBIT, REL_X) < 0 ||
+        ioctl(mouse_fd, UI_SET_RELBIT, REL_Y) < 0 ||
         ioctl(mouse_fd, UI_SET_RELBIT, REL_WHEEL) < 0 ||
         ioctl(mouse_fd, UI_SET_EVBIT, EV_ABS) < 0 ||
         ioctl(mouse_fd, UI_SET_PROPBIT, INPUT_PROP_POINTER) < 0)
@@ -136,6 +139,13 @@ static void input_event(const unsigned char *p, int width, int height)
     case 3:
         if (supported_key(code - 8))
             key_state(code - 8, down);
+        break;
+    case 4:
+        if (down || (!code && !y))
+            return;
+        if (code) emit_input(mouse_fd, EV_REL, REL_X, (int16_t)code);
+        if (y) emit_input(mouse_fd, EV_REL, REL_Y, (int16_t)y);
+        emit_input(mouse_fd, EV_SYN, SYN_REPORT, 0);
         break;
     }
 }

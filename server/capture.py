@@ -10,7 +10,7 @@ import time
 import threading
 
 from audio import send_packet, stream_audio
-from k3_cursor import cursor_session
+from k3_cursor import cursor_session, pointer_session
 
 resolution, fps, codec, *rates = sys.argv[1:]
 stopping = False
@@ -36,20 +36,30 @@ def seat():
         return None
     if uid == str(os.getuid()):
         prefix = []
+        # 按 Wayland 套接字选择合成器，避免误选嵌套会话。
+        with socket.socket(socket.AF_UNIX) as display:
+            display.settimeout(2)
+            try:
+                display.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], "wayland-0"))
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                return None
+            pid, user, _ = struct.unpack("iII", display.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if user != os.getuid():
+                return None
     elif uid == query("id", "-u", "sddm"):
         prefix = ["sudo", "-n", "runuser", "-u", "sddm", "-G", "video", "--"]
+        labwc = sp.run(["pgrep", "-u", uid, "-x", "labwc"], capture_output=True, text=True)
+        if labwc.returncode:
+            return None
+        pid = labwc.stdout.strip().splitlines()[0]
     else:
         raise RuntimeError("当前活动桌面不属于远控用户")
-    labwc = sp.run(["pgrep", "-u", uid, "-x", "labwc"], capture_output=True, text=True)
-    if labwc.returncode:
-        return None
-    pid = labwc.stdout.strip().splitlines()[0]
     command = prefix + ["env", "XDG_RUNTIME_DIR=/run/user/" + uid, "WAYLAND_DISPLAY=wayland-0"]
     if sp.run(command + ["wlr-randr"], stdout=sp.DEVNULL, timeout=3).returncode:
         return None
     cursor = Path(os.environ["XDG_RUNTIME_DIR"]) / "k3-remote.cursor"
     independent = uid == str(os.getuid()) and cursor.is_file() and cursor.read_text() == session
-    return pid, command, independent
+    return pid, command, independent, uid == str(os.getuid())
 
 
 def output(command, op):
@@ -67,6 +77,12 @@ def tty_size():
 def send_cursor(data):
     if not stopping:
         send_packet(media, struct.pack(">QQH", 0, len(data), 0) + data)
+
+
+def send_lock(data):
+    # 输入端先切换模式，过滤另一种模式下仍在途的移动。
+    os.write(3, data)
+    send_cursor(data)
 
 
 def capture_drm():
@@ -104,11 +120,13 @@ def capture_drm():
         graphical = active is not None
         session = active
         cursor_active = graphical and session[2]
+        compositor = session[0] if graphical and session[3] else None
         size = resolution if graphical else tty_size()
         source, sink = socket.socketpair(type=socket.SOCK_SEQPACKET)
         sink.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         # 仅 DRM 读取进程需要 GETFB2 权限。
-        with source, sink, cursor_session(cursor_active, send_cursor if rates else None) as cursor:
+        with (source, sink, cursor_session(cursor_active, send_cursor if rates else None) as cursor,
+              pointer_session(compositor, send_lock) as wait_pointer):
             reader = sp.Popen([
                 "sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                 "-p", f"User={os.getuid()}", "-p", "SupplementaryGroups=video",
@@ -124,8 +142,7 @@ def capture_drm():
             try:
                 refresh = time.monotonic() + 2
                 while not stopping:
-                    time.sleep(.1)
-                    if terminal.read_text() != previous:
+                    if not wait_pointer() or terminal.read_text() != previous:
                         active = None
                         resume = True
                         break

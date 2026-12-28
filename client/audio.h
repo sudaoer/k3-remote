@@ -228,7 +228,7 @@ static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs, bool 
     }
     if (!wan && !output.emplace(false).open()) {
         fprintf(stderr, "WASAPI 播放失败\n");
-        return;
+        output.reset();
     }
     AudioPacket packet;
     int64_t retryAt = 0;
@@ -239,12 +239,13 @@ static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs, bool 
             if (!opus.readUdp()) return;
             pts = opus.previousPts;
         } else {
-            if (!receiveAll(socket, &packet, wan ? 18 : sizeof packet)) return;
+            if (!receiveAll(socket, &packet, 18)) return;
             pts = _byteswap_uint64(packet.timestamp);
-            if (wan && !pts && !packet.length()) {
+            if (!pts && !packet.length()) {
                 if (!receiveCursor(socket, _byteswap_uint64(packet.sent))) return;
                 continue;
             }
+            if (!wan && !receiveAll(socket, packet.data + 2, sizeof packet.data - 2)) return;
             if (wan && !opus.read(socket, packet.length(), pts, _byteswap_uint64(packet.sent))) return;
         }
         if (wan) {
@@ -260,13 +261,15 @@ static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs, bool 
             }
             pcm = opus.frame->data[0];
         }
+        if (!wan && !output) continue;
         if (output && output->write(pcm, pts, offsetUs, opus.jitterUs)) {
             retryAt = 0;
             continue;
         }
         if (!wan) {
             fprintf(stderr, "WASAPI 播放失败\n");
-            return;
+            output.reset();
+            continue;
         }
         if (closing) return;
         if (!retryAt) fprintf(stderr, "音频设备不可用，等待恢复\n");

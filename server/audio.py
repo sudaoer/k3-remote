@@ -186,7 +186,7 @@ def record(conn, pipe, opus):
                 else:
                     send_packet(conn, packet)
             else:
-                conn.sendall(struct.pack(">QQ", pts, now) + data)
+                send_packet(conn, struct.pack(">QQ", pts, now) + data)
     except OSError:
         return
 

@@ -5,8 +5,9 @@ app="$HOME/k3-remote"
 dir=/usr/local/lib/k3-remote
 unit=/etc/systemd/system/k3-vkms.service
 envfile="$HOME/.config/labwc/environment.d/90-k3-remote.env"
+launcher="$HOME/.local/bin/labwc"
 greeter=/etc/sddm.conf.d/zz-k3-remote.conf
-programs="k3-remote k3-drm k3-venc"
+programs="k3-remote k3-drm k3-venc k3-pointer.so"
 modules="drm_shmem_helper.ko vkms.ko load-vkms.sh"
 scripts="output.py capture.py audio.py"
 devices=WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3
@@ -55,7 +56,7 @@ elif [ "$1" = install ]; then
     exit 1
 fi
 
-for path in "$dir" "$dir/session" "$dir/session/lxqt-session" "$dir/labwc.env" "$unit" "$app"; do
+for path in "$dir" "$dir/session" "$dir/session/lxqt-session" "$dir/labwc.env" "$dir/labwc" "$dir/k3-pointer.so" "$unit" "$app"; do
     if [ -L "$path" ]; then echo "$path 是符号链接，操作已停止" >&2; exit 1; fi
 done
 if [ -f "$unit" ] && ! grep -Fxq "WorkingDirectory=$dir" "$unit"; then
@@ -74,12 +75,15 @@ if [ "$1" = uninstall ]; then
     if [ "$(readlink "$envfile")" = "$dir/labwc.env" ]; then
         rm -f "$envfile"
     fi
+    if [ "$(readlink "$launcher")" = "$dir/labwc" ]; then
+        rm -f "$launcher"
+    fi
     remove_legacy_environment
     if is_k3_greeter; then
         sudo -n rm -f "$greeter"
     fi
     if [ -d "$dir" ]; then
-        (cd "$dir" && sudo -n rm -f labwc.env session/lxqt-session $modules)
+        (cd "$dir" && sudo -n rm -f labwc k3-pointer.so labwc.env session/lxqt-session $modules)
         if [ -d "$dir/session" ]; then sudo -n rmdir --ignore-fail-on-non-empty "$dir/session"; fi
         sudo -n rmdir --ignore-fail-on-non-empty "$dir"
     fi
@@ -110,6 +114,11 @@ case "$(uname -r) $(uname -v)" in
 esac
 test -c /dev/dri/card2
 test -x /usr/bin/lxqt-session
+test -x /usr/bin/labwc
+test -x /lib/ld-linux-riscv64-lp64d.so.1
+if [ -e "$launcher" ] || [ -L "$launcher" ]; then
+    test "$(readlink "$launcher")" = "$dir/labwc" || { echo "$launcher 已被占用" >&2; exit 1; }
+fi
 if [ -e "$envfile" ] || [ -L "$envfile" ]; then
     test "$(readlink "$envfile")" = "$dir/labwc.env" || { echo "$envfile 已被占用" >&2; exit 1; }
 fi
@@ -141,7 +150,7 @@ if ! command -v wlr-randr >/dev/null || ! command -v pactl >/dev/null || ! comma
     sudo -n apt-get install -y --no-install-recommends --no-upgrade --no-remove wlr-randr pulseaudio-utils libopus0 </dev/null
 fi
 sudo -n install -d -m 755 "$dir" "$dir/session"
-sudo -n install -m 644 $modules "$dir/"
+sudo -n install -m 644 $modules k3-pointer.so "$dir/"
 sudo -n tee "$unit" >/dev/null <<'UNIT'
 [Unit]
 Description=K3 VKMS
@@ -166,6 +175,16 @@ systemctl is-active k3-vkms.service
 mkdir -p "$app"
 chmod 755 $programs
 mv -f $programs $scripts $modules "$app/"
+sudo -n tee "$dir/labwc" >/dev/null <<'LABWC'
+#!/bin/sh
+if [ "$3" = -S ] && [ "$4" = lxqt-session ]; then
+    exec /lib/ld-linux-riscv64-lp64d.so.1 --preload /usr/local/lib/k3-remote/k3-pointer.so /usr/bin/labwc "$@"
+fi
+exec /usr/bin/labwc "$@"
+LABWC
+sudo -n chmod 755 "$dir/labwc"
+mkdir -p "$HOME/.local/bin"
+if [ ! -L "$launcher" ]; then ln -s "$dir/labwc" "$launcher"; fi
 sudo -n tee "$dir/session/lxqt-session" >/dev/null <<'SESSION'
 #!/bin/sh
 export PATH="${PATH#/usr/local/lib/k3-remote/session:}"
