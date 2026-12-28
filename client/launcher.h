@@ -132,7 +132,7 @@ class Launcher {
         units = add(L"STATIC", L"kbps · 0 自动", SS_RIGHT, 302, 342, 122, 23);
         for (auto control : {target, maximum})
             SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(5), px(5)));
-        udp = add(L"BUTTON", L"UDP 视频纠错", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 381, 134, 26);
+        udp = add(L"BUTTON", L"UDP 音视频纠错", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 381, 134, 26);
         udpHint = add(L"STATIC", L"需放行 UDP 5733，额外占用带宽", SS_RIGHT, 159, 383, 265, 23);
         details = add(L"BUTTON", L"查看日志", WS_TABSTOP, 312, 297, 112, 30);
         status = add(L"STATIC", L"就绪", SS_NOPREFIX, 24, 341, 275, 62);

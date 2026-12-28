@@ -2,11 +2,75 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <wrl/client.h>
+
+struct AudioPacket {
+    uint64_t timestamp, sent;
+    BYTE data[240 * 4];
+
+    int length() const { return data[0] * 256 + data[1]; }
+};
+static_assert(sizeof(AudioPacket) == 976);
+
+static void receiveCursors(SOCKET socket) {
+    AudioPacket header;
+    while (receiveAll(socket, &header, 18)) {
+        if (header.timestamp || header.length() || !receiveCursor(socket, _byteswap_uint64(header.sent)))
+            return;
+    }
+}
+
+static struct {
+    struct Item { AudioPacket packet; int64_t arrival; };
+    std::mutex lock;
+    std::condition_variable ready;
+    std::deque<Item> pending;
+    std::optional<uint32_t> last;
+} udpAudio;
+
+static void resetAudioQueue() {
+    std::lock_guard guard(udpAudio.lock);
+    udpAudio.pending.clear();
+    udpAudio.last.reset();
+}
+
+static void queueAudio(const uint8_t *data, unsigned size) {
+    if (size < 4) return;
+    uint32_t number;
+    memcpy(&number, data, 4);
+    number = ntohl(number);
+    data += 4;
+    size -= 4;
+    auto bytes = [](const uint8_t *p, unsigned n) -> unsigned {
+        if (n < 18) return 0;
+        unsigned length = p[16] * 256 + p[17];
+        return length && length <= 550 && length + 18 <= n ? length + 18 : 0;
+    };
+    unsigned current = bytes(data, size);
+    if (!current || bytes(data + current, size - current) != size - current) return;
+    const auto arrival = nowUs();
+    std::lock_guard guard(udpAudio.lock);
+    auto &last = udpAudio.last;
+    if (last && int32_t(number - *last) <= 0) return;
+    auto push = [&](const uint8_t *p, unsigned n) {
+        if (udpAudio.pending.size() == 8) udpAudio.pending.pop_front();
+        auto &item = udpAudio.pending.emplace_back();
+        memcpy(&item.packet, p, n);
+        item.arrival = arrival;
+    };
+    // 副本只补紧邻的前一包，缺口更大时直接推进，不等待迟到的报文。
+    if (size > current && (!last || number - *last > 1)) push(data + current, size - current);
+    push(data, current);
+    last = number;
+    udpAudio.ready.notify_one();
+}
 
 struct OpusAudio {
     AVCodecContext *context{};
@@ -37,7 +101,30 @@ struct OpusAudio {
         if (length < 1 || length > 1275 || pts <= 0 || sent < pts || sent < previousSent ||
             av_new_packet(packet, length) < 0 || !receiveAll(socket, packet->data, length))
             return false;
-        auto arrival = nowUs();
+        return decode(pts, sent, nowUs());
+    }
+
+    bool readUdp() {
+        for (;;) {
+            std::unique_lock guard(udpAudio.lock);
+            while (!closing && udpAudio.pending.empty())
+                udpAudio.ready.wait_for(guard, std::chrono::milliseconds(100));
+            if (closing) return false;
+            auto item = udpAudio.pending.front();
+            udpAudio.pending.pop_front();
+            guard.unlock();
+            auto &p = item.packet;
+            int64_t pts = _byteswap_uint64(p.timestamp), sent = _byteswap_uint64(p.sent);
+            if (pts <= 0 || sent < pts || sent < previousSent || nowUs() - item.arrival > 80000) continue;
+            if (av_new_packet(packet, p.length()) < 0) return false;
+            memcpy(packet->data, p.data + 2, p.length());
+            if (decode(pts, sent, item.arrival)) return true;
+            avcodec_flush_buffers(context);
+            previousPts = 0;
+        }
+    }
+
+    bool decode(int64_t pts, int64_t sent, int64_t arrival) {
         if (!previousPts || pts <= previousPts || pts - previousPts > 15000) {
             if (previousPts) avcodec_flush_buffers(context);
             jitterUs = 0;
@@ -142,23 +229,25 @@ static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs, bool 
         fprintf(stderr, "WASAPI 播放失败\n");
         return;
     }
-    struct Packet {
-        uint64_t timestamp;
-        uint64_t sent;
-        BYTE data[240 * 4];
-    } packet;
-    static_assert(sizeof packet == 976);
+    AudioPacket packet;
     int64_t retryAt = 0;
-    while (receiveAll(socket, &packet, wan ? 18 : sizeof packet)) {
-        const int64_t pts = _byteswap_uint64(packet.timestamp);
+    for (;;) {
+        int64_t pts;
         const BYTE *pcm = packet.data;
-        if (wan) {
-            int length = (packet.data[0] << 8) | packet.data[1];
-            if (!pts && !length) {
+        if (datagram != INVALID_SOCKET) {
+            if (!opus.readUdp()) return;
+            pts = opus.previousPts;
+        } else {
+            if (!receiveAll(socket, &packet, wan ? 18 : sizeof packet)) return;
+            pts = _byteswap_uint64(packet.timestamp);
+            if (wan && !pts && !packet.length()) {
                 if (!receiveCursor(socket, _byteswap_uint64(packet.sent))) return;
                 continue;
             }
-            if (!opus.read(socket, length, pts, _byteswap_uint64(packet.sent)) || closing) return;
+            if (wan && !opus.read(socket, packet.length(), pts, _byteswap_uint64(packet.sent))) return;
+        }
+        if (wan) {
+            if (closing) return;
             // 远程会话切换可能暂时撤销音频端点。持续解码，只在有新包时重试输出。
             if (retryAt && nowUs() < retryAt) continue;
             if (!output) {

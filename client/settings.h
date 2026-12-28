@@ -38,7 +38,7 @@ inline std::wstring validateSettings(const Settings &s) {
         s.codec != L"vp9" && s.codec != L"mjpeg")
         return L"请选择视频编码。";
     if (s.wan && s.udp && s.codec != L"h264" && s.codec != L"h265")
-        return L"请选择 H.264、H.265 或取消勾选 UDP 视频纠错。";
+        return L"请选择 H.264、H.265 或取消勾选 UDP 音视频纠错。";
     if (s.codec == L"vp8" && !valid_codec(K3_VP8, s.width, s.height))
         return L"VP8 的宽和高都不能超过 2048。";
     if (!valid_mode(s.width, s.height, s.fps)) {

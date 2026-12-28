@@ -32,7 +32,7 @@ if ($Fps -notmatch '\A[1-9][0-9]{0,2}\z' -or [int]$Fps -gt $maxFps) {
     throw "$Resolution 下的帧率必须是 1～$maxFps 的整数。"
 }
 if (!$Wan -and ($TargetKbps -or $MaxKbps)) { throw '设置码率时请指定 -Wan。' }
-if ($Udp -and (!$Wan -or $Codec -notin 'h264', 'h265', 'hevc')) { throw 'UDP 视频纠错需要 -Wan 并选择 H.264 或 H.265。' }
+if ($Udp -and (!$Wan -or $Codec -notin 'h264', 'h265', 'hevc')) { throw 'UDP 音视频纠错需要 -Wan 并选择 H.264 或 H.265。' }
 if ($Wan -and $Codec -eq 'mjpeg') { throw '广域网模式不支持 MJPEG，请选择其他编码。' }
 foreach ($kbps in $TargetKbps, $MaxKbps) {
     if ($kbps -and ($kbps -lt 128 -or $kbps -gt 200000)) { throw '码率请填 0 或 128～200000 的整数。' }

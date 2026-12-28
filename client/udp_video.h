@@ -44,6 +44,10 @@ class UdpVideo {
     void accept(const uint8_t *p, unsigned size, uint64_t token, int64_t now) {
         if (size <= header || field(p, 8) != token) return;
         int64_t pts = int64_t(field(p + 8, 8));
+        if (!pts) {
+            queueAudio(p + 16, size - 16);
+            return;
+        }
         unsigned bytes = unsigned(field(p + 16, 4)), number = unsigned(field(p + 20, 4));
         unsigned group = unsigned(field(p + 24, 2)), index = p[26], offset = group * groupSize;
         if (pts <= lastPts || bytes > K3_MAX_FRAME_BYTES || offset >= bytes || p[27] > 1) return;

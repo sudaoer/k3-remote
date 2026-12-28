@@ -138,6 +138,7 @@ static bool connectTo(SOCKET &conn, const wchar_t *host, const wchar_t *port) {
 }
 
 static bool connectVideo() {
+    resetAudioQueue();
     sockaddr_in peer{};
     int size = sizeof peer, buffer = 4 * 1024 * 1024;
     uint64_t token;
@@ -807,7 +808,7 @@ int wmain(int argc, wchar_t **argv) {
             return 1;
         }
     }
-    std::thread reader, audio;
+    std::thread reader, audio, cursors;
     int result;
     if (test) {
         Frame frame;
@@ -816,12 +817,14 @@ int wmain(int argc, wchar_t **argv) {
                             avcodec_get_name(codecId), frame.w, frame.h, frame.pixels.size());
     } else {
         audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs), wan);
+        if (datagram != INVALID_SOCKET) cursors = std::thread(receiveCursors, sound);
         result = display(settings.fullscreen, gui ? settings.board.c_str() : argv[1], reader);
     }
     closing = true;
     shutdown(conn, SD_BOTH);
     shutdown(sound, SD_BOTH);
     if (audio.joinable()) audio.join();
+    if (cursors.joinable()) cursors.join();
     if (reader.joinable()) reader.join();
     closeStreams();
     WSACleanup();

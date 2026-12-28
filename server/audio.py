@@ -121,12 +121,15 @@ class AudioRoute:
 
 
 class OpusEncoder:
-    def __init__(self):
+    def __init__(self, token=None):
         import ctypes
 
         self.lib = lib = ctypes.CDLL("libopus.so.0")
         self.state = ctypes.create_string_buffer(lib.opus_encoder_get_size(2))
-        self.buffer = ctypes.create_string_buffer(1275)
+        self.buffer = ctypes.create_string_buffer(550 if token else 1275)
+        self.token = token
+        self.number = 0
+        self.backup = b""
         self.previous = 0
         lookahead = ctypes.c_int()
         # libopus 的 OPUS_APPLICATION_RESTRICTED_LOWDELAY、SET_BITRATE 和 GET_LOOKAHEAD。
@@ -139,6 +142,7 @@ class OpusEncoder:
     def packet(self, data, pts):
         # 持续静音停发后，编解码器从相同的状态恢复。
         if self.previous and not 0 < pts - self.previous <= 15000:
+            self.backup = b""
             if self.lib.opus_encoder_ctl(self.state, 4028):  # OPUS_RESET_STATE
                 raise RuntimeError("无法重置 Opus 编码器")
         self.previous = pts
@@ -146,7 +150,14 @@ class OpusEncoder:
         if size <= 0:
             raise RuntimeError(f"Opus 编码失败，错误码 {size}")
         sent = time.monotonic_ns() // 1000
-        return struct.pack(">QQH", pts - self.delay, sent, size) + self.buffer[:size]
+        record = struct.pack(">QQH", pts - self.delay, sent, size) + self.buffer[:size]
+        if not self.token:
+            return record
+        # 视频时间戳 0 标识音频。附上前一个连续包，下一包到达时可补回单个缺包。
+        self.number = (self.number + 1) & 0xffffffff
+        data = struct.pack(">QQI", self.token, 0, self.number) + record + self.backup
+        self.backup = record
+        return data
 
 
 def record(conn, pipe, opus):
@@ -166,17 +177,24 @@ def record(conn, pipe, opus):
                 zeros = zeros + 1 if data == silence else 0
                 if zeros > 10:
                     continue
-                send_packet(conn, opus.packet(data, pts))
+                packet = opus.packet(data, pts)
+                if opus.token:
+                    try:
+                        conn.send(packet, socket.MSG_DONTWAIT)
+                    except BlockingIOError:
+                        continue
+                else:
+                    send_packet(conn, packet)
             else:
                 conn.sendall(struct.pack(">QQ", pts, now) + data)
     except OSError:
         return
 
 
-def stream_audio(conn, done, wan=False):
+def stream_audio(conn, done, wan=False, token=None):
     route = AudioRoute()
     try:
-        opus = OpusEncoder() if wan else None
+        opus = OpusEncoder(token) if wan else None
         while not done.is_set():
             if not os.path.exists(os.environ["XDG_RUNTIME_DIR"] + "/pulse/native") or not route.update():
                 done.wait(1)
@@ -195,11 +213,11 @@ def stream_audio(conn, done, wan=False):
                     # PipeWire 中断与网络阻塞同时发生时，仍能响应会话退出。
                     while worker.is_alive() and not done.is_set():
                         worker.join(.1)
-                    if worker.is_alive():
+                    if worker.is_alive() and not token:
                         try:
                             conn.shutdown(socket.SHUT_WR)
                         except OSError:
                             pass
-                        worker.join()
+                    worker.join()
     finally:
         route.close()

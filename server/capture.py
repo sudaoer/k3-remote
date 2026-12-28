@@ -164,7 +164,9 @@ done = threading.Event()
 media = socket.socket(fileno=4)
 if rates:
     media.settimeout(3)
-audio = threading.Thread(target=stream_audio, args=(media, done, bool(rates)))
+token = int(rates[2], 16) if len(rates) == 3 else None
+datagram = socket.socket(fileno=5) if token else None
+audio = threading.Thread(target=stream_audio, args=(datagram or media, done, bool(rates), token))
 audio.start()
 try:
     with pending.open("w") as mode:
@@ -179,3 +181,5 @@ finally:
     mode_file.unlink(missing_ok=True)
     audio.join()
     media.close()
+    if datagram:
+        datagram.close()
