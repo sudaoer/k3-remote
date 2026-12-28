@@ -41,7 +41,7 @@ static int adapt(struct Qos *q, VencRcAttr *rc, uint64_t now, const struct tcp_i
         if (q->delay && extra < 12 && now >= q->cooldown) ++q->healthy;
         else q->healthy = 0;
         if (q->healthy >= 3) {
-            next += next / 8 + 75;
+            next += next / (next * 2 < q->target ? 4 : 8) + 75;
             if (next > q->target) next = q->target;
             q->healthy = 0;
         }
@@ -82,7 +82,7 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now)
         q->start = now;
         q->acked = info.tcpi_bytes_acked;
     }
-    if (now - q->epoch >= 5000000) {
+    if (now - q->epoch >= 750000) {
         // 保留最近一至两个窗口的最低延迟，使直连和中继切换后能重新建立基线。
         q->best = q->recent;
         q->recent = 0;
@@ -108,7 +108,13 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now)
     int margin = 2000000 / q->rate;
     if (margin > 80000) margin = 80000;
     if (margin < 25000) margin = 25000;
-    uint64_t flight = (uint64_t)q->kbps * (info.tcpi_min_rtt + (uint64_t)margin) / 8000;
+    // TCP 最低 RTT 可能仍来自旧路径，用近期回执下界和当前平滑 RTT 修正。
+    uint64_t rtt = info.tcpi_min_rtt;
+    if (info.tcpi_rtt > rtt && q->best > rtt + 15000) {
+        rtt = q->best - 15000;
+        if (rtt > info.tcpi_rtt) rtt = info.tcpi_rtt;
+    }
+    uint64_t flight = q->kbps * (rtt + margin) / 8000;
     flight += 2 * info.tcpi_snd_mss;
     if ((uint64_t)info.tcpi_notsent_bytes * 8 > (unsigned)q->kbps * 20 ||
         (uint64_t)outstanding > flight) {
