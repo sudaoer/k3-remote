@@ -132,7 +132,7 @@ struct OpusAudio {
             // 只为当前播放余量未覆盖的抖动补缓冲，随后每秒收回 10 ms。
             auto variation = (arrival - previousArrival) - (sent - previousSent);
             auto needed = variation + (sent - pts) - audioDelayUs;
-            jitterUs = std::clamp<int64_t>(std::max(jitterUs - 100, needed), 0, 30000);
+            jitterUs = std::clamp<int64_t>(std::max(jitterUs - 100, needed), 0, 20000);
         }
         previousPts = pts;
         previousSent = sent;
@@ -200,10 +200,11 @@ public:
         const int64_t next = now + queued * 1000LL / 48;
         const int64_t target = pts + offsetUs.load() + audioDelayUs + jitterUs;
         const int64_t error = target - next;
-        // 共享模式按设备周期消耗队列，避免将周期内的波动误判为时钟漂移。
-        if (error < -15000) return true;
+        // 共享模式按设备周期消耗队列。广域网多容许一个 Opus 包的抖动。
+        const int64_t limit = wan ? 25000 : 15000;
+        if (error < -limit) return true;
         UINT32 silence = 0;
-        if (error > (queued ? 15000 : 0))
+        if (error > (queued ? limit : 0))
             silence = std::min<int64_t>(error * 48 / 1000, capacity - queued - frames);
         BYTE *data;
         if (FAILED(render->GetBuffer(frames + silence, &data))) return false;
