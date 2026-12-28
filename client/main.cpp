@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -71,6 +72,7 @@ static HHOOK keyboardHook;
 static int wheelDelta;
 static constexpr UINT streamEnd = WM_APP + 1;
 static constexpr UINT capturedKey = WM_APP + 2;
+static constexpr UINT inputReady = WM_APP + 4;
 static constexpr UINT ttyBase = 0x1000;
 static constexpr UINT originalSize = 0x1100;
 static bool fullscreen;
@@ -94,8 +96,9 @@ static bool waitSocket(SOCKET socket, short events) {
 static bool receiveAll(SOCKET socket, void *buffer, int size) {
     auto data = static_cast<char *>(buffer);
     while (size > 0) {
-        if ((startupCancel || wan) && !waitSocket(socket, POLLRDNORM)) return false;
+        if ((startupCancel || wan || socket == sound) && !waitSocket(socket, POLLRDNORM)) return false;
         int n = recv(socket, data, size, 0);
+        if (n == SOCKET_ERROR && wan && WSAGetLastError() == WSAEWOULDBLOCK) continue;
         if (n <= 0) return false;
         data += n;
         size -= n;
@@ -295,15 +298,42 @@ struct Decoder {
 
 static std::optional<Decoder> decoder;
 
-static void event(HWND window, Byte type, bool down, int x, int y = 0) {
-    Byte data[]{type, Byte(down), Byte(x >> 8), Byte(x), Byte(y >> 8), Byte(y), 0, 0};
-    for (int i = 0; i < 8;) {
-        int sent = send(conn, (char*)data + i, 8 - i, 0);
+using InputPacket = std::array<Byte, 8>;
+static std::deque<InputPacket> pendingInput;
+static int inputOffset;
+static bool inputFailed;
+
+static void failInput(HWND window) {
+    inputFailed = true;
+    PostMessageW(window, streamEnd, 0, 0);
+}
+
+static bool sendInput(HWND window, const InputPacket &data) {
+    while (inputOffset < int(data.size())) {
+        int sent = send(conn, reinterpret_cast<const char *>(data.data()) + inputOffset,
+                        int(data.size()) - inputOffset, 0);
         if (sent <= 0) {
-            PostMessageW(window, streamEnd, 0, 0);
-            return;
+            if (!wan || sent == 0 || WSAGetLastError() != WSAEWOULDBLOCK) failInput(window);
+            return false;
         }
-        i += sent;
+        inputOffset += sent;
+    }
+    inputOffset = 0;
+    return true;
+}
+
+static void event(HWND window, Byte type, bool down, int x, int y = 0) {
+    InputPacket data{type, Byte(down), Byte(x >> 8), Byte(x), Byte(y >> 8), Byte(y), 0, 0};
+    if (inputFailed) return;
+    if (pendingInput.empty() && (sendInput(window, data) || inputFailed)) return;
+    // 只合并队尾尚未写出任何字节的相邻移动，保留按键和点击前的坐标。
+    if (type == 1 && !pendingInput.empty() && pendingInput.back()[0] == 1 &&
+        (pendingInput.size() > 1 || !inputOffset)) {
+        pendingInput.back() = data;
+    } else if (pendingInput.size() >= 256) {
+        failInput(window);
+    } else {
+        pendingInput.push_back(data);
     }
 }
 
@@ -637,6 +667,12 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case inputReady:
+        if (wp != conn || inputFailed) return 0;
+        if (WSAGETSELECTERROR(lp)) failInput(window);
+        else while (!pendingInput.empty() && sendInput(window, pendingInput.front()))
+            pendingInput.pop_front();
+        return 0;
     case cursorChanged:
         remoteCursor.refresh(window);
         return 0;
@@ -684,6 +720,10 @@ static int display(bool startFullscreen, const wchar_t *board, std::thread &read
     HWND window = CreateWindowW(wc.lpszClassName, L"K3 远程桌面", WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, wc.hInstance, nullptr);
     if (!window) return 1;
+    if (wan && WSAAsyncSelect(conn, window, inputReady, FD_WRITE)) {
+        DestroyWindow(window);
+        return 1;
+    }
     connectionBar = createConnectionBar(window);
     if (!connectionBar) {
         DestroyWindow(window);
