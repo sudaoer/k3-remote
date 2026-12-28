@@ -95,10 +95,15 @@ def capture_drm():
     active = None
     resume = False
 
-    def configure():
+    def configure(*, opening=False):
         nonlocal active, geometry, resume
         try:
             current = seat()
+            # 等独立光标会话锁定合成后再提交模式，让静止的全屏窗口也更新首帧。
+            if opening and current and current[2] and rates:
+                active = current
+                resume = True
+                return
             if current:
                 op = "configure" if current != active else "layout"
                 layout = output(current[1], "resume" if resume else op)
@@ -116,7 +121,7 @@ def capture_drm():
     terminal = Path("/sys/class/tty/tty0/active")
     while not stopping:
         previous = terminal.read_text()
-        configure()
+        configure(opening=True)
         graphical = active is not None
         session = active
         cursor_active = graphical and session[2]
@@ -127,6 +132,10 @@ def capture_drm():
         # 仅 DRM 读取进程需要 GETFB2 权限。
         with (source, sink, cursor_session(cursor_active, send_cursor if rates else None) as cursor,
               pointer_session(compositor, send_lock) as wait_pointer):
+            if cursor and rates:
+                configure()
+                if active != session:
+                    continue
             reader = sp.Popen([
                 "sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                 "-p", f"User={os.getuid()}", "-p", "SupplementaryGroups=video",

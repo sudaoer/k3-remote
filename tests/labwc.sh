@@ -38,7 +38,28 @@ test "$(readlink /proc/$pid/exe)" = /usr/bin/labwc
 test "$(pgrep -u "$USER" -x labwc)" = "$pid"
 test "$(pidof labwc)" = "$pid"
 test -S "$XDG_RUNTIME_DIR/k3-remote.pointer-$pid"
-sleep 1
+# 面板在屏幕配置变化后主动退出，由同一个 lwrespawn 重新拉起。
+wait_panel() {
+    for i in $(seq 1 80); do
+        panel=$(busctl --user list --no-legend |
+            awk '$1 == "org.kde.StatusNotifierWatcher" && $3 == "lxqt-panel" {print $2}')
+        if [ -n "$panel" ] && [ "$panel" != "$1" ] &&
+                [ "$(pgrep -P "$supervisor" -x lxqt-panel)" = "$panel" ]; then
+            printf 'lwrespawn %s → lxqt-panel %s\n' "$supervisor" "$panel"
+            return 0
+        fi
+        sleep .1
+    done
+    echo "等待 lwrespawn $supervisor 重新启动 LXQt 面板超时" >&2
+    return 1
+}
+supervisor=$(pgrep -f '/lwrespawn lxqt-panel$')
+wait_panel ''
+export WAYLAND_DISPLAY=wayland-0
+wlr-randr --output HEADLESS-1 --scale 2
+wait_panel "$panel"
+wlr-randr --output HEADLESS-1 --custom-mode 1920x1080@60Hz
+wait_panel "$panel"
 for app in lxqt-session pcmanfm-qt lxqt-panel; do
     child=$(pgrep -x "$app")
     if grep -q 'k3-pointer.so' "/proc/$child/maps"; then exit 1; fi

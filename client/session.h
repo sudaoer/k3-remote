@@ -111,8 +111,7 @@ static bool stopService(const std::wstring &board, std::wstring &log) {
     bool ok = ssh::run(board, L"sudo -n systemctl stop k3-remote || "
                              L"test \"$(systemctl show k3-remote -p LoadState --value)\" = not-found",
                        nullptr, output);
-    log += output;
-    if (!ok) log += L"\r\n请在板端检查 k3-remote 服务是否已停止。";
+    if (!ok) log += output + L"\r\n请在板端检查 k3-remote 服务是否已停止。";
     return ok;
 }
 

@@ -319,6 +319,12 @@ class Display:
     def watch(self) -> None:
         if not self.shm or not self.pointer:
             raise ValueError("图形会话尚无指针或共享内存")
+        # 保持 Virtual-1 合成，防止全屏应用的缓冲区绕过合成器直接送显。
+        # 不设置 PAINT_CURSORS，独立光标仍由下方的光标会话采集。
+        output = self.new(self.manager, 0, self.source, 0)
+        for obj, op, _ in self.synced():
+            if obj == output and op == 5:
+                raise ValueError("输出采集会话已停止")
         self.show(b"\0")
         while True:
             self.deadline = 0
