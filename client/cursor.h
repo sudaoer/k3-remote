@@ -7,37 +7,28 @@ struct CursorImage {
     int w, h, x, y;
     std::vector<uint32_t> pixels;
 
-    HCURSOR create(int cw, int ch) const {
-        BITMAPINFO info{};
-        info.bmiHeader = {sizeof(BITMAPINFOHEADER), cw, -ch, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
-        void *data{};
-        ICONINFO icon{};
-        icon.xHotspot = std::min(cw-1, MulDiv(x, cw, w));
-        icon.yHotspot = std::min(ch-1, MulDiv(y, ch, h));
-        icon.hbmColor = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &data, nullptr, 0);
-        if (!icon.hbmColor) return nullptr;
-        // Wayland 和 DirectComposition 使用预乘 Alpha，系统光标接收直通颜色。
-        for (int j = 0; j < ch; ++j) for (int i = 0; i < cw; ++i) {
-            auto p = pixels[((2*j+1)*h/(2*ch))*w + (2*i+1)*w/(2*cw)];
-            auto a = p >> 24;
-            if (a && a != 255) {
-                auto channel = [=](int n) {
-                    return std::min(255u, (((p >> n) & 255u)*255 + a/2)/a) << n;
-                };
-                p = (a << 24) | channel(16) | channel(8) | channel(0);
-            }
-            static_cast<uint32_t *>(data)[j*cw+i] = a ? p : 0;
-        }
-        std::vector<WORD> mask(((cw+15)/16)*ch, 0xffff);
-        icon.hbmMask = CreateBitmap(cw, ch, 1, 1, mask.data());
-        HCURSOR handle = icon.hbmMask ? CreateIconIndirect(&icon) : nullptr;
-        if (icon.hbmMask) DeleteObject(icon.hbmMask);
-        DeleteObject(icon.hbmColor);
-        return handle;
+    D2D_MATRIX_3X2_F localTransform(POINT pos, RECT r) const {
+        int cw = std::clamp(MulDiv(w, r.right-r.left, width), 1, 512);
+        int ch = std::clamp(MulDiv(h, r.bottom-r.top, height), 1, 512);
+        D2D_MATRIX_3X2_F matrix{};
+        matrix._11 = float(cw)/w;
+        matrix._22 = float(ch)/h;
+        matrix._31 = std::clamp(pos.x, r.left, r.right-1) - std::min(cw-1, MulDiv(x, cw, w));
+        matrix._32 = std::clamp(pos.y, r.top, r.bottom-1) - std::min(ch-1, MulDiv(y, ch, h));
+        return matrix;
+    }
+
+    D2D_MATRIX_3X2_F remoteTransform(POINT pos, RECT r) const {
+        D2D_MATRIX_3X2_F matrix{};
+        matrix._11 = float(r.right-r.left)/width;
+        matrix._22 = float(r.bottom-r.top)/height;
+        matrix._31 = r.left + (pos.x-x)*matrix._11;
+        matrix._32 = r.top + (pos.y-y)*matrix._22;
+        return matrix;
     }
 };
 
-// 释放键鼠后，光标和视频共享同一个 HWND，裁剪范围为窗口内的视频矩形。
+// ClipCursor 只限制热点，光标图像由视频窗口的合成图层裁剪。
 struct CursorLayer {
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D11DeviceContext> context;
@@ -78,16 +69,10 @@ struct CursorLayer {
         return SUCCEEDED(surface->EndDraw()) && texture && SUCCEEDED(pointer->SetContent(surface.Get()));
     }
 
-    bool show(HWND window, std::shared_ptr<const CursorImage> next, POINT pos, RECT r) {
+    bool show(HWND window, const std::shared_ptr<const CursorImage> &next, RECT r, D2D_MATRIX_3X2_F matrix) {
         if (!device && !open(window)) return false;
         if (next != image && !upload(*next)) return false;
         image = next;
-        float sx = float(r.right-r.left)/width, sy = float(r.bottom-r.top)/height;
-        D2D_MATRIX_3X2_F matrix{};
-        matrix._11 = sx;
-        matrix._22 = sy;
-        matrix._31 = r.left + (pos.x-next->x)*sx;
-        matrix._32 = r.top + (pos.y-next->y)*sy;
         return SUCCEEDED(root->SetClip(D2D_RECT_F{float(r.left), float(r.top), float(r.right), float(r.bottom)})) &&
             SUCCEEDED(pointer->SetTransform(matrix)) && SUCCEEDED(device->Commit());
     }
@@ -109,7 +94,6 @@ struct RemoteCursor {
     std::mutex lock;
     HWND host{};
     bool posted{}, stopped{};
-    HCURSOR local{};
     CursorLayer layer;
 
     void notify() {
@@ -123,25 +107,26 @@ struct RemoteCursor {
         notify();
     }
 
+    void moveLocal(HWND window, POINT pos, RECT r) {
+        const auto &s = shown.image;
+        if (s && !layer.show(window, s, r, s->localTransform(pos, r))) layer = {};
+    }
+
     void update(HWND window) {
         if (host != window) return;
         RECT client{};
-        GetClientRect(window, &client);
-        RECT r = frameRect(client, width, height);
         const auto &s = shown.image;
-        if (!s || shown.locked || captured == window || !shown.pos || IsRectEmpty(&client) || IsIconic(window))
+        if (!s || shown.locked || !GetClientRect(window, &client) || IsRectEmpty(&client) || IsIconic(window)) {
             layer.hide();
-        else if (!layer.show(window, s, *shown.pos, r))
-            layer = {};
-        HCURSOR previous = local;
-        local = nullptr;
-        if (captured == window) {
-            if (s && !shown.locked)
-                local = s->create(std::clamp(MulDiv(s->w, r.right-r.left, width), 1, 512),
-                                  std::clamp(MulDiv(s->h, r.bottom-r.top, height), 1, 512));
-            SetCursor(local);
+            return;
         }
-        if (previous) DestroyCursor(previous);
+        RECT r = frameRect(client, width, height);
+        if (captured == window) {
+            POINT p;
+            if (GetCursorPos(&p) && ScreenToClient(window, &p)) moveLocal(window, p, r);
+            else layer.hide();
+        } else if (!shown.pos) layer.hide();
+        else if (!layer.show(window, s, r, s->remoteTransform(*shown.pos, r))) layer = {};
     }
 
     void refresh(HWND window, bool attach = false) {
@@ -173,9 +158,6 @@ struct RemoteCursor {
         }
         shown = {};
         layer = {};
-        if (local && GetCursor() == local) SetCursor(nullptr);
-        if (local) DestroyCursor(local);
-        local = nullptr;
     }
 };
 static RemoteCursor remoteCursor;

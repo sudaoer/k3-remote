@@ -470,7 +470,10 @@ static void captureInput(HWND window) {
     captured = window;
     SetCapture(window);
     if (GetCapture() != window || !confineMouse(window)) releaseInput(window);
-    else remoteCursor.update(window);
+    else {
+        SetCursor(nullptr);
+        remoteCursor.update(window);
+    }
 }
 
 struct WindowShape {
@@ -704,6 +707,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (IsRectEmpty(&r)) return 0;
             r = frameRect(r, width, height);
+            remoteCursor.moveLocal(window, p, r);
             int w = r.right - r.left, h = r.bottom - r.top;
             event(window, 1, false,
                   MulDiv(std::clamp<int>(p.x - r.left, 0, w-1), width-1, std::max(1, w-1)),
@@ -738,7 +742,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_SETCURSOR:
         if (captured != window) break;
-        SetCursor(remoteCursor.local);
+        SetCursor(nullptr);
         return TRUE;
     case WM_SIZE:
         // Windows 贴靠最大化时可能直接调整窗口，跳过 SC_MAXIMIZE。
@@ -750,7 +754,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOVE:
         layoutBar(window);
         if (captured == window && (IsIconic(window) || !confineMouse(window))) releaseInput(window);
-        if (msg == WM_SIZE) remoteCursor.update(window);
+        if (msg == WM_SIZE || captured == window) remoteCursor.update(window);
         break;
     case WM_KILLFOCUS:
         releasedChord = fullscreenKey = false;

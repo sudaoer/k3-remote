@@ -16,6 +16,36 @@ static void check(size_t index, int type, int x, int y) {
     assert(p[0] == type && int16_t(p[2]*256+p[3]) == x && int16_t(p[4]*256+p[5]) == y);
 }
 
+static void checkCursorEdges() {
+    width = 1280;
+    height = 720;
+    HWND window = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 640, 480,
+                                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    assert(window);
+    auto image = std::make_shared<CursorImage>(48, 48, 8, 12, std::vector<uint32_t>(48*48, 0xffffffff));
+    remoteCursor.latest = {image, std::nullopt};
+    remoteCursor.refresh(window, true);
+    assert(!remoteCursor.layer.image);
+
+    // 捕获后无需等待远端位置。热点可到达四角，图像超出的部分交给图层裁剪。
+    captured = window;
+    pendingInput = {{1}};
+    inputOffset = 0;
+    RECT r = frameRect({0, 0, 640, 480}, width, height);
+    for (LONG y : {60, 419}) for (LONG x : {0, 639}) {
+        procedure(window, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+        assert(remoteCursor.layer.image == image);
+        auto m = image->localTransform({x, y}, r);
+        assert(m._11 == 0.5f && m._22 == 0.5f && m._31 == x-4 && m._32 == y-6);
+        check(0, 1, x ? 1279 : 0, y == 60 ? 0 : 719);
+    }
+    captured = nullptr;
+    remoteCursor.update(window);
+    assert(!remoteCursor.layer.image);
+    remoteCursor.close();
+    DestroyWindow(window);
+}
+
 int main() {
     // 队首模拟已发送一部分的位移，不能改写它，也不能跨过按键合并。
     pendingInput.push_back({4, 0, 0, 3});
@@ -77,4 +107,5 @@ int main() {
     closesocket(peer);
     closesocket(listener);
     WSACleanup();
+    checkCursorEdges();
 }
