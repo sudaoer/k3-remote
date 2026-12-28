@@ -48,7 +48,7 @@ if [ "$1" = install ]; then
 fi
 
 if [ ! -L "$app/k3_cursor.py" ] && { [ ! -e "$app/k3_cursor.py" ] ||
-        grep -Fxq '# K3-Remote' "$app/k3_cursor.py"; }; then
+        head -n 1 "$app/k3_cursor.py" | tr -d '\r' | grep -Fxq '# K3-Remote'; }; then
     scripts="$scripts k3_cursor.py"
 elif [ "$1" = install ]; then
     echo "$app/k3_cursor.py 已被占用" >&2
