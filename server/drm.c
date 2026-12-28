@@ -96,6 +96,7 @@ static int send_prime(int tty)
     if (poll(&peer, 1, 0) > 0) return 0;
     uint32_t previous = tty ? 0 : primary.info.fb_id;
     uint32_t id = wait_for_fb(previous);
+    int same = previous && id == previous;
     // 软件光标和应用重绘可能连续提交两次，第二次还可能复用上一帧的缓冲区。
     if (previous && id && id != previous) id = wait_for_fb(id);
     if (!id || !get_fb(&primary, id)) return 1;
@@ -124,7 +125,8 @@ static int send_prime(int tty)
     }
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t timestamp = htobe64(now.tv_sec * 1000000ULL + now.tv_nsec / 1000);
+    uint64_t timestamp = htobe64((now.tv_sec * 1000000ULL + now.tv_nsec / 1000) |
+                                 (same ? K3_SAME_FB : 0));
     struct iovec data = {&timestamp, sizeof timestamp};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
     struct msghdr msg = {

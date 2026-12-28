@@ -141,9 +141,10 @@ static int encode(int width, int height, int fps, VencRcAttr *wan)
             ret = fd == -1 ? 0 : -1;
             break;
         }
-        frame.stVFrame.u64PTS = be64toh(captured);
+        captured = be64toh(captured);
+        frame.stVFrame.u64PTS = captured & ~K3_SAME_FB;
         if (wan) {
-            ret = select_frame(&qos, wan, frame.stVFrame.u64PTS);
+            ret = select_frame(&qos, wan, frame.stVFrame.u64PTS, !!(captured & K3_SAME_FB));
             if (ret <= 0) {
                 close(fd);
                 if (ret < 0) break;

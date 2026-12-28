@@ -72,7 +72,7 @@ static void session(int fd, int audio)
                               {target_kbps ? audio : -1, POLLIN, 0}};
     unsigned char packet[8];
     uint64_t feedback;
-    uint64_t last_feedback = now_us();
+    uint64_t last_feedback = now_us(), last_input = 0;
     size_t used = 0, received = 0;
     int mapped = 0;
     while (!stopping && waitpid(encoder, NULL, WNOHANG) == 0) {
@@ -119,8 +119,14 @@ static void session(int fd, int audio)
             break;
         used += n;
         if (used == sizeof packet) {
-            if (mapped)
+            if (mapped) {
                 input_event(packet, width, height);
+                if (target_kbps && now_us() - last_input >= 50000) {
+                    uint64_t activity = 0;
+                    send(layout[0], &activity, sizeof activity, MSG_DONTWAIT | MSG_NOSIGNAL);
+                    last_input = now_us();
+                }
+            }
             used = 0;
         }
     }

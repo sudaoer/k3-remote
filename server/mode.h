@@ -5,6 +5,8 @@
 #include <string.h>
 
 #define K3_MAX_FRAME_BYTES (16 * 1024 * 1024)
+// DRM 与编码器之间用时间戳最高位标记本次采样未观察到主平面切换。
+#define K3_SAME_FB (UINT64_C(1) << 63)
 
 enum VideoCodec {
     K3_INVALID = 0, K3_H264 = 1, K3_HEVC = 2, K3_VP8 = 3, K3_VP9 = 4, K3_MJPEG = 5

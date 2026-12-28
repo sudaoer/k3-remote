@@ -10,6 +10,7 @@ struct Qos {
     int skipped, healthy, congested;
     uint64_t start, acked, cooldown;
     uint64_t best, recent, epoch, delay;
+    uint64_t active_until, last_frame;
 };
 
 // 每 250 ms 统计一次。持续拥塞时缩减预算，健康回执连续出现后再逐步恢复。
@@ -72,7 +73,7 @@ static int adapt(struct Qos *q, VencRcAttr *rc, uint64_t now, const struct tcp_i
 }
 
 // 只在提交给 VPU 之前跳帧，已编码的参考帧仍按顺序完整发送。
-static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now)
+static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now, int same)
 {
     struct tcp_info info = {0};
     socklen_t size = sizeof info;
@@ -88,8 +89,15 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now)
         q->recent = 0;
         q->epoch = now;
     }
+    int idle = now > q->active_until;
+    uint64_t active_until = now + (q->fps < 20 ? 2000000 / q->fps : 100000);
+    if (!same) q->active_until = active_until;
     uint64_t delay;
     while (recv(4, &delay, sizeof delay, MSG_DONTWAIT) == sizeof delay) {
+        if (!delay) {
+            q->active_until = active_until;
+            continue;
+        }
         // 同一窗口用最快的回执排除单个大帧的影响。
         if (!q->best || delay < q->best) q->best = delay;
         if (!q->recent || delay < q->recent) q->recent = delay;
@@ -99,9 +107,15 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now)
         int ret = adapt(q, rc, now, &info);
         if (ret) return ret;
     }
-    q->credit += q->rate;
-    if (q->credit < q->fps) return 0;
-    q->credit -= q->fps;
+    if (now > q->active_until) {
+        // 同一 FB 也能原地更新，每隔 250 ms 仍提交一次，兼顾音画校时。
+        if (now - q->last_frame < 250000) return 0;
+    } else {
+        if (idle) q->credit = q->fps - q->rate;
+        q->credit += q->rate;
+        if (q->credit < q->fps) return 0;
+        q->credit -= q->fps;
+    }
     // 本地 TCP 可能已经把数据送入路由器的队列，同时限制未发送和未确认的字节数。
     int outstanding;
     if (ioctl(3, TIOCOUTQ, &outstanding)) return -errno;
@@ -121,5 +135,6 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now)
         ++q->skipped;
         return 0;
     }
+    q->last_frame = now;
     return 1;
 }
