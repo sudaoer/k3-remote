@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <wrl/client.h>
@@ -63,23 +64,24 @@ class Audio {
     Ptr<IAudioRenderClient> render;
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     UINT32 capacity{};
-    bool running{};
-    UINT32 frames = 240;
-    OpusAudio opus;
+    bool initialized{}, running{};
+    const bool wan;
+    const UINT32 frames;
 
 public:
+    explicit Audio(bool wan) : wan(wan), frames(wan ? 480 : 240) {}
+
     ~Audio() {
         if (running) client->Stop();
         render.Reset();
         client.Reset();
         if (ready) CloseHandle(ready);
+        if (initialized) CoUninitialize();
     }
 
-    bool open(bool wan) {
-        if (wan) {
-            if (!opus.open()) return false;
-            frames = 480;
-        }
+    bool open() {
+        initialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        if (!initialized) return false;
         Ptr<IMMDeviceEnumerator> enumerator;
         Ptr<IMMDevice> device;
         WAVEFORMATEX format{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
@@ -97,60 +99,84 @@ public:
             SUCCEEDED(client->GetService(IID_PPV_ARGS(&render)));
     }
 
-    bool play(SOCKET socket, const std::atomic<int64_t>& offsetUs) {
-        struct Packet {
-            uint64_t timestamp;
-            uint64_t sent;
-            BYTE data[240 * 4];
-        } packet;
-        static_assert(sizeof packet == 976);
-        while (receiveAll(socket, &packet, opus.context ? 18 : sizeof packet)) {
-            const int64_t pts = _byteswap_uint64(packet.timestamp);
-            const BYTE *pcm = packet.data;
-            if (opus.context) {
-                int length = (packet.data[0] << 8) | packet.data[1];
-                if (!opus.read(socket, length, pts, _byteswap_uint64(packet.sent))) return false;
-                pcm = opus.frame->data[0];
-            }
-            UINT32 queued;
-            if (FAILED(client->GetCurrentPadding(&queued))) return false;
-            while (capacity - queued < frames) {
-                if (WaitForSingleObject(ready, 250) != WAIT_OBJECT_0 ||
-                    FAILED(client->GetCurrentPadding(&queued))) return false;
-            }
-            const auto now = nowUs();
-            const int64_t next = now + queued * 1000LL / 48;
-            const int64_t target = pts + offsetUs.load() + audioDelayUs + opus.jitterUs;
-            const int64_t error = target - next;
-            // 共享模式按设备周期消耗队列，避免将周期内的波动误判为时钟漂移。
-            if (error < -15000) continue;
-            UINT32 silence = 0;
-            if (error > (queued ? 15000 : 0))
-                silence = std::min<int64_t>(error * 48 / 1000, capacity - queued - frames);
-            BYTE *data;
-            if (FAILED(render->GetBuffer(frames + silence, &data))) return false;
-            memset(data, 0, silence * 4);
-            memcpy(data + silence * 4, pcm, frames * 4);
-            if (FAILED(render->ReleaseBuffer(frames + silence, 0))) return false;
-            if (!running) {
-                if (FAILED(client->Start())) return false;
-                running = true;
-            }
+    bool write(const BYTE *pcm, int64_t pts, const std::atomic<int64_t>& offsetUs, int64_t jitterUs) {
+        UINT32 queued;
+        if (FAILED(client->GetCurrentPadding(&queued))) return false;
+        const auto deadline = wan ? GetTickCount64() + 250 : 0;
+        while (capacity - queued < frames) {
+            DWORD result = WaitForSingleObject(ready, wan ? 25 : 250);
+            if (wan && (closing || GetTickCount64() >= deadline)) return false;
+            if (wan && result == WAIT_TIMEOUT) continue;
+            if (result != WAIT_OBJECT_0 || FAILED(client->GetCurrentPadding(&queued))) return false;
+        }
+        const auto now = nowUs();
+        const int64_t next = now + queued * 1000LL / 48;
+        const int64_t target = pts + offsetUs.load() + audioDelayUs + jitterUs;
+        const int64_t error = target - next;
+        // 共享模式按设备周期消耗队列，避免将周期内的波动误判为时钟漂移。
+        if (error < -15000) return true;
+        UINT32 silence = 0;
+        if (error > (queued ? 15000 : 0))
+            silence = std::min<int64_t>(error * 48 / 1000, capacity - queued - frames);
+        BYTE *data;
+        if (FAILED(render->GetBuffer(frames + silence, &data))) return false;
+        memset(data, 0, silence * 4);
+        memcpy(data + silence * 4, pcm, frames * 4);
+        if (FAILED(render->ReleaseBuffer(frames + silence, 0))) return false;
+        if (!running) {
+            if (FAILED(client->Start())) return false;
+            running = true;
         }
         return true;
     }
 };
 
 static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs, bool wan) {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(hr)) {
-        fprintf(stderr, "音频线程 COM 初始化失败\n");
+    OpusAudio opus;
+    std::optional<Audio> output;
+    if (wan && !opus.open()) {
+        fprintf(stderr, "无法初始化 Opus 解码器\n");
         return;
     }
-    {
-        Audio audio;
-        if (!audio.open(wan) || !audio.play(socket, offsetUs))
-            fprintf(stderr, "WASAPI 播放失败\n");
+    if (!wan && !output.emplace(false).open()) {
+        fprintf(stderr, "WASAPI 播放失败\n");
+        return;
     }
-    CoUninitialize();
+    struct Packet {
+        uint64_t timestamp;
+        uint64_t sent;
+        BYTE data[240 * 4];
+    } packet;
+    static_assert(sizeof packet == 976);
+    int64_t retryAt = 0;
+    while (receiveAll(socket, &packet, wan ? 18 : sizeof packet)) {
+        const int64_t pts = _byteswap_uint64(packet.timestamp);
+        const BYTE *pcm = packet.data;
+        if (wan) {
+            int length = (packet.data[0] << 8) | packet.data[1];
+            if (!opus.read(socket, length, pts, _byteswap_uint64(packet.sent)) || closing) return;
+            // 远程会话切换可能暂时撤销音频端点。持续解码，只在有新包时重试输出。
+            if (retryAt && nowUs() < retryAt) continue;
+            if (!output) {
+                if (!output.emplace(true).open()) output.reset();
+                if (closing) return;
+                // 设备初始化时间不计入下一包的网络抖动。
+                opus.previousArrival = nowUs();
+                opus.jitterUs = 0;
+            }
+            pcm = opus.frame->data[0];
+        }
+        if (output && output->write(pcm, pts, offsetUs, opus.jitterUs)) {
+            retryAt = 0;
+            continue;
+        }
+        if (!wan) {
+            fprintf(stderr, "WASAPI 播放失败\n");
+            return;
+        }
+        if (closing) return;
+        if (!retryAt) fprintf(stderr, "音频设备不可用，等待恢复\n");
+        output.reset();
+        retryAt = nowUs() + 1000000;
+    }
 }
