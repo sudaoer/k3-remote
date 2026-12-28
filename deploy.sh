@@ -115,7 +115,6 @@ esac
 test -c /dev/dri/card2
 test -x /usr/bin/lxqt-session
 test -x /usr/bin/labwc
-test -x /lib/ld-linux-riscv64-lp64d.so.1
 if [ -e "$launcher" ] || [ -L "$launcher" ]; then
     test "$(readlink "$launcher")" = "$dir/labwc" || { echo "$launcher 已被占用" >&2; exit 1; }
 fi
@@ -177,8 +176,9 @@ chmod 755 $programs
 mv -f $programs $scripts $modules "$app/"
 sudo -n tee "$dir/labwc" >/dev/null <<'LABWC'
 #!/bin/sh
-if [ "$3" = -S ] && [ "$4" = lxqt-session ]; then
-    exec /lib/ld-linux-riscv64-lp64d.so.1 --preload /usr/local/lib/k3-remote/k3-pointer.so /usr/bin/labwc "$@"
+module=/usr/local/lib/k3-remote/k3-pointer.so
+if [ "$3" = -S ] && [ "$4" = lxqt-session ] && [ -r "$module" ]; then
+    export LD_PRELOAD="$module${LD_PRELOAD:+:$LD_PRELOAD}"
 fi
 exec /usr/bin/labwc "$@"
 LABWC

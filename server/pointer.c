@@ -8,6 +8,18 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 
+// 只在 labwc 中加载本模块，保留会话原有的预加载库。
+__attribute__((constructor)) static void restore_preload(void)
+{
+    const char *value = getenv("LD_PRELOAD");
+    Dl_info info;
+    if (!value || !dladdr(restore_preload, &info)) return;
+    size_t n = strlen(info.dli_fname);
+    if (strncmp(value, info.dli_fname, n)) return;
+    if (value[n] == ':') setenv("LD_PRELOAD", value + n + 1, 1);
+    else if (!value[n]) unsetenv("LD_PRELOAD");
+}
+
 // 同一应用可给多个窗口申请锁，labwc 的单座席同时只有一个活动锁。
 struct pointer_lock {
     struct wl_list link;
