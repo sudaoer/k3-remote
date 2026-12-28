@@ -27,6 +27,8 @@ extern "C" {
 using Byte = unsigned char;
 static SOCKET conn = INVALID_SOCKET;
 static SOCKET sound = INVALID_SOCKET;
+static SOCKET datagram = INVALID_SOCKET;
+static uint64_t videoToken, decodedBytes;
 static bool wan;
 static int64_t audioDelayUs;
 
@@ -102,6 +104,7 @@ static bool receiveAll(SOCKET socket, void *buffer, int size) {
 }
 
 #include "audio.h"
+#include "udp_video.h"
 
 static bool connectTo(SOCKET &conn, const wchar_t *host, const wchar_t *port) {
     ADDRINFOW hints{}, *list;
@@ -133,13 +136,33 @@ static bool connectTo(SOCKET &conn, const wchar_t *host, const wchar_t *port) {
     return true;
 }
 
+static bool connectVideo() {
+    sockaddr_in peer{};
+    int size = sizeof peer, buffer = 4 * 1024 * 1024;
+    uint64_t token;
+    if (getpeername(conn, reinterpret_cast<sockaddr *>(&peer), &size) ||
+        !receiveAll(conn, &token, sizeof token)) return false;
+    datagram = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                          WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED);
+    if (datagram == INVALID_SOCKET || connect(datagram, reinterpret_cast<sockaddr *>(&peer), size))
+        return false;
+    setsockopt(datagram, SOL_SOCKET, SO_RCVBUF, (char *)&buffer, sizeof buffer);
+    videoToken = _byteswap_uint64(token);
+    decodedBytes = 0;
+    for (int i = 0; i < 3; ++i)
+        if (send(datagram, reinterpret_cast<const char *>(&token), sizeof token, 0) != sizeof token)
+            return false;
+    return true;
+}
+
 static bool handshake() {
     int timeout = 10000;
     setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
     uint64_t stamp;
     Byte hdr[10];
     if (!receiveAll(conn, hdr, sizeof hdr)) return false;
-    wan = !memcmp(hdr, "K3R5", 4);
+    bool udp = !memcmp(hdr, "K3R6", 4);
+    wan = udp || !memcmp(hdr, "K3R5", 4);
     if (!wan && memcmp(hdr, "K3R4", 4)) return false;
     width = hdr[4] * 256 + hdr[5];
     height = hdr[6] * 256 + hdr[7];
@@ -154,14 +177,29 @@ static bool handshake() {
         default: return false;
     }
     if (!receiveAll(conn, &stamp, sizeof stamp)) return false;
+    if (udp && ((codecId != AV_CODEC_ID_H264 && codecId != AV_CODEC_ID_HEVC) || !connectVideo()))
+        return false;
     videoClock.offsetUs = nowUs() - int64_t(_byteswap_uint64(stamp));
     // 按帧周期在 30 Hz 的 50 ms 和 60 Hz 的 15 ms 之间线性插值，区间外沿用端点。
     audioDelayUs = std::clamp(15000 + 35000 * (60 - fps) / fps, 15000, 50000);
     return true;
 }
 
+// 音频连接的反向通道由解码线程独占，键鼠事件不必与反馈拼包。
+static bool sendFeedback(uint64_t pts) {
+    uint64_t feedback[] = {_byteswap_uint64(pts), _byteswap_uint64(decodedBytes)};
+    int size = datagram == INVALID_SOCKET ? 8 : 16;
+    for (int i = 0; i < size;) {
+        int n = send(sound, reinterpret_cast<const char *>(feedback) + i, size - i, 0);
+        if (n <= 0) return false;
+        i += n;
+    }
+    return true;
+}
+
 struct Decoder {
     Video video;
+    UdpVideo udp;
     int64_t lastFeedback{};
     AVCodecContext *context{};
     AVPacket *packet = av_packet_alloc();
@@ -193,14 +231,19 @@ struct Decoder {
             if (result == 0) break;
             if (result != AVERROR(EAGAIN)) return false;
 
-            uint32_t length;
-            uint64_t stamp;
-            if (!receiveAll(conn, &stamp, sizeof stamp) || !receiveAll(conn, &length, sizeof length)) return false;
-            length = ntohl(length);
-            if (!length || length > K3_MAX_FRAME_BYTES || av_new_packet(packet, length) < 0)
-                return false;
-            packet->pts = _byteswap_uint64(stamp);
-            if (!receiveAll(conn, packet->data, packet->size)) return false;
+            if (datagram != INVALID_SOCKET) {
+                if (!udp.read(datagram, videoToken, packet, []{ return sendFeedback(0); })) return false;
+                decodedBytes += packet->size;
+            } else {
+                uint32_t length;
+                uint64_t stamp;
+                if (!receiveAll(conn, &stamp, sizeof stamp) || !receiveAll(conn, &length, sizeof length)) return false;
+                length = ntohl(length);
+                if (!length || length > K3_MAX_FRAME_BYTES || av_new_packet(packet, length) < 0)
+                    return false;
+                packet->pts = _byteswap_uint64(stamp);
+                if (!receiveAll(conn, packet->data, packet->size)) return false;
+            }
             // VP9 Profile 0 关键帧可切换尺寸，先释放旧尺寸的 D3D11 参考纹理。
             if (codecId == AV_CODEC_ID_VP9 && context->pix_fmt == AV_PIX_FMT_D3D11 &&
                 (packet->data[0] & 0xfc) == 0x80)
@@ -212,14 +255,8 @@ struct Decoder {
         frame.pts = decoded->pts;
         if (wan) {
             auto now = nowUs();
-            if (now - lastFeedback >= 50000) {
-                // 音频连接的反向通道由解码线程独占，键鼠事件不必与反馈拼包。
-                uint64_t stamp = _byteswap_uint64(frame.pts);
-                for (int i = 0; i < 8;) {
-                    int n = send(sound, reinterpret_cast<const char *>(&stamp) + i, 8 - i, 0);
-                    if (n <= 0) return false;
-                    i += n;
-                }
+            if (now - lastFeedback >= (datagram == INVALID_SOCKET ? 50000 : 15000)) {
+                if (!sendFeedback(frame.pts)) return false;
                 lastFeedback = now;
             }
         }
@@ -679,9 +716,9 @@ static std::wstring previewAddress(const std::wstring &board) {
 }
 
 static void closeStreams() {
-    for (auto socket : {conn, sound})
+    for (auto socket : {conn, sound, datagram})
         if (socket != INVALID_SOCKET) closesocket(socket);
-    conn = sound = INVALID_SOCKET;
+    conn = sound = datagram = INVALID_SOCKET;
     current = {};
     decoder.reset();
 }
@@ -705,7 +742,8 @@ static bool prepareSession(const Settings &s, std::atomic_bool &cancel, std::wst
     } else {
         progress(L"正在解码首帧…");
         if (!decoder.emplace().start(true)) error = L"无法初始化视频解码器。";
-        else if (!decoder->readFrame(current)) error = L"无法接收或解码首帧。";
+        else if (!decoder->readFrame(current)) error = s.udp ?
+            L"无法接收或解码首帧，请检查 UDP 5733 是否可达。" : L"无法接收或解码首帧。";
     }
     startupCancel = nullptr;
     if (error.empty() && !cancel) return true;

@@ -9,7 +9,7 @@ class Launcher {
     static constexpr DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     static constexpr const wchar_t *codecs[] = {L"h264", L"h265", L"vp8", L"vp9", L"mjpeg"};
     HWND window{}, board{}, address{}, size{}, rate{}, codec{}, hint{}, full{}, status{}, action{}, details{}, logView{};
-    HWND wan{}, targetLabel{}, target{}, maxLabel{}, maximum{}, units{};
+    HWND wan{}, targetLabel{}, target{}, maxLabel{}, maximum{}, units{}, udp{}, udpHint{};
     HFONT font{}, heading{};
     HBRUSH background{}, field{};
     COLORREF ink{}, subtle{}, accent{}, warning{};
@@ -24,8 +24,8 @@ class Launcher {
     int px(int n) const { return MulDiv(n, dpi, 96); }
 
     void resize() {
-        int extra = Button_GetCheck(wan) == BST_CHECKED ? 46 : 0;
-        for (auto control : {targetLabel, target, maxLabel, maximum, units})
+        int extra = Button_GetCheck(wan) == BST_CHECKED ? 86 : 0;
+        for (auto control : {targetLabel, target, maxLabel, maximum, units, udp, udpHint})
             ShowWindow(control, extra ? SW_SHOW : SW_HIDE);
         auto move = [&](HWND control, int x, int y) {
             SetWindowPos(control, nullptr, px(x), px(y + extra), 0, 0,
@@ -33,7 +33,6 @@ class Launcher {
         };
         move(status, 24, 341);
         move(action, 312, 343);
-        move(logView, 24, 406);
         RECT r{0, 0, px(448), px((expanded ? 532 : 406) + extra)};
         AdjustWindowRectEx(&r, style, FALSE, 0);
         RECT work{}, pos{};
@@ -47,7 +46,14 @@ class Launcher {
             MONITORINFO info{};
             info.cbSize = sizeof(info);
             if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
-                y = std::max(info.rcWork.top, std::min(pos.top, info.rcWork.bottom - h));
+                work = info.rcWork;
+            y = std::max(work.top, std::min(pos.top, work.bottom - h));
+        }
+        if (expanded) {
+            int trim = std::clamp(h - int(work.bottom - work.top), 0, px(extra));
+            h -= trim;
+            SetWindowPos(logView, nullptr, px(24), px(406 + extra), px(400),
+                         std::max(px(30), px(106) - trim), SWP_NOZORDER | SWP_NOACTIVATE);
         }
         SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -70,6 +76,7 @@ class Launcher {
             SetWindowTheme(control, dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
         SetWindowTheme(full, L"", L"");
         SetWindowTheme(wan, L"", L"");
+        SetWindowTheme(udp, L"", L"");
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 
@@ -125,6 +132,8 @@ class Launcher {
         units = add(L"STATIC", L"kbps · 0 自动", SS_RIGHT, 302, 342, 122, 23);
         for (auto control : {target, maximum})
             SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(5), px(5)));
+        udp = add(L"BUTTON", L"UDP 视频纠错", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 381, 134, 26);
+        udpHint = add(L"STATIC", L"需放行 UDP 5733，额外占用带宽", SS_RIGHT, 159, 383, 265, 23);
         details = add(L"BUTTON", L"查看日志", WS_TABSTOP, 312, 297, 112, 30);
         status = add(L"STATIC", L"就绪", SS_NOPREFIX, 24, 341, 275, 62);
         action = add(L"BUTTON", L"连接", WS_TABSTOP | BS_OWNERDRAW, 312, 343, 112, 40, IDOK);
@@ -152,6 +161,7 @@ class Launcher {
             if (s.codec == codecs[i]) ComboBox_SetCurSel(codec, i);
         Button_SetCheck(full, s.fullscreen ? BST_CHECKED : BST_UNCHECKED);
         Button_SetCheck(wan, s.wan ? BST_CHECKED : BST_UNCHECKED);
+        Button_SetCheck(udp, s.udp ? BST_CHECKED : BST_UNCHECKED);
         SetWindowTextW(target, std::to_wstring(s.targetKbps).c_str());
         SetWindowTextW(maximum, std::to_wstring(s.maxKbps).c_str());
         SetWindowTextW(address, L"");
@@ -179,6 +189,7 @@ class Launcher {
             };
             settings.targetKbps = kbps(target);
             settings.maxKbps = kbps(maximum);
+            settings.udp = Button_GetCheck(udp) == BST_CHECKED;
         }
         auto problem = validateSettings(settings);
         SetWindowTextW(hint, problem.empty() ? bitrateHint(settings).c_str() : problem.c_str());
@@ -200,7 +211,8 @@ class Launcher {
     }
 
     void busy(bool active) {
-        for (auto control : {board, size, rate, codec, full, wan, target, maximum}) EnableWindow(control, !active);
+        for (auto control : {board, size, rate, codec, full, wan, target, maximum, udp})
+            EnableWindow(control, !active);
         SetWindowTextW(action, active ? L"取消" : L"连接");
         EnableWindow(action, TRUE);
         SetFocus(action);
@@ -246,7 +258,7 @@ class Launcher {
             bool input = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX ||
                          control == logView || control == codec;
             SetTextColor(HDC(wp), control == status && failed ? warning :
-                control == hint || control == address ? subtle : ink);
+                control == hint || control == address || control == udpHint ? subtle : ink);
             LOGBRUSH brush{};
             GetObjectW(input ? field : background, sizeof(brush), &brush);
             SetBkColor(HDC(wp), brush.lbColor);
@@ -280,7 +292,7 @@ class Launcher {
             } else if (HWND(lp) == details && HIWORD(wp) == BN_CLICKED) {
                 toggleLog(!expanded);
             } else if (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_EDITCHANGE ||
-                       (HWND(lp) == wan && HIWORD(wp) == BN_CLICKED) ||
+                       ((HWND(lp) == wan || HWND(lp) == udp) && HIWORD(wp) == BN_CLICKED) ||
                        ((HWND(lp) == target || HWND(lp) == maximum) && HIWORD(wp) == EN_CHANGE)) {
                 PostMessageW(window, changed, HWND(lp) == board, 0);
             }

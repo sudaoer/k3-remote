@@ -14,6 +14,7 @@
 #include <sys/vb_api.h>
 #include <venc/venc_api.h>
 #include "mode.h"
+#include "udp.h"
 #include "qos.h"
 
 static atomic_int finished;
@@ -72,6 +73,7 @@ static int send_packet(struct Partitions *parts, const StreamBufferInfo *packet)
     }
     if (!packet->u32Size || packet->u32Size > K3_MAX_FRAME_BYTES - parts->size)
         return -EMSGSIZE;
+    if (video_token) return send_datagrams(packet);
     if (packet->eCodecType == MPP_STREAM_CODEC_VP8 || packet->eCodecType == MPP_STREAM_CODEC_VP9) {
         // MPP 只在关键帧的末片标记 bKeyFrame。用首个关键帧确定本通道的分片数。
         ++parts->count;
@@ -171,7 +173,7 @@ int main(int argc, char **argv)
         [K3_MJPEG] = MPP_STREAM_CODEC_MJPEG
     };
     int width, height, fps;
-    if ((argc != 4 && argc != 6) || !parse_mode(argv[1], argv[2], &width, &height, &fps)) return 1;
+    if ((argc != 4 && argc != 6 && argc != 7) || !parse_mode(argv[1], argv[2], &width, &height, &fps)) return 1;
     enum VideoCodec codec = parse_codec(argv[3]);
     if (!valid_codec(codec, width, height)) return 1;
     signal(SIGPIPE, SIG_IGN);
@@ -184,13 +186,19 @@ int main(int argc, char **argv)
         .u32BitRate = mbps * 1000000,
         .u32MaxBitRate = mbps * 2000000
     };
-    if (argc == 6) {
+    if (argc >= 6) {
         int target, maximum;
         if (codec == K3_MJPEG ||
             !parse_wan_rates(width, height, fps, argv[4], argv[5], &target, &maximum)) return 1;
         rc.u32BitRate = target * 1000;
         rc.u32MaxBitRate = maximum * 1000;
         fprintf(stderr, "广域网视频目标 %d kbps，上限 %d kbps\n", target, maximum);
+    }
+    if (argc == 7) {
+        if ((codec != K3_H264 && codec != K3_HEVC) || strlen(argv[6]) != 16 ||
+            strspn(argv[6], "0123456789abcdef") != 16) return 1;
+        video_token = strtoull(argv[6], NULL, 16);
+        if (!video_token) return 1;
     }
     if (codec == K3_H264 || codec == K3_HEVC) {
         rc.u32MinQp = 22;
@@ -217,7 +225,7 @@ int main(int argc, char **argv)
     if ((ret = VENC_CreateChn(0, &attr))) goto venc;
     if ((ret = VENC_EnableChn(0))) goto channel;
     if (codec != K3_MJPEG) ret = VENC_SetRateControl(0, &rc);
-    if (!ret) ret = encode(width, height, fps, argc == 6 ? &rc : NULL);
+    if (!ret) ret = encode(width, height, fps, argc >= 6 ? &rc : NULL);
     VENC_DisableChn(0);
 channel:
     VENC_DestroyChn(0);

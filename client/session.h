@@ -127,7 +127,7 @@ static bool startService(const Settings &s, const std::wstring &ip, std::atomic_
         std::to_wstring(s.width) + L"x" + std::to_wstring(s.height) + L" " +
         std::to_wstring(s.fps) + L" " + s.codec;
     if (s.wan)
-        command += L" wan " + std::to_wstring(s.targetKbps) + L" " + std::to_wstring(s.maxKbps);
+        command += (s.udp ? L" udp " : L" wan ") + std::to_wstring(s.targetKbps) + L" " + std::to_wstring(s.maxKbps);
     command +=
         L" && echo K3_REMOTE_STARTED && { for i in $(seq 1 50); do "
         L"ss -H4ltn 'sport = :5733' | grep -q LISTEN && exit 0; sleep 0.1; done; exit 1; }";

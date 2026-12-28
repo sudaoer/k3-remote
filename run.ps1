@@ -7,7 +7,8 @@ param(
     [string]$Codec = 'h264',
     [switch]$Wan,
     [int]$TargetKbps = 0,
-    [int]$MaxKbps = 0
+    [int]$MaxKbps = 0,
+    [switch]$Udp
 )
 $ErrorActionPreference = 'Stop'
 if ($Resolution -notmatch '\A([1-9][0-9]{2,3})x([1-9][0-9]{2,3})\z') {
@@ -31,6 +32,7 @@ if ($Fps -notmatch '\A[1-9][0-9]{0,2}\z' -or [int]$Fps -gt $maxFps) {
     throw "$Resolution 下的帧率必须是 1～$maxFps 的整数。"
 }
 if (!$Wan -and ($TargetKbps -or $MaxKbps)) { throw '设置码率时请指定 -Wan。' }
+if ($Udp -and (!$Wan -or $Codec -notin 'h264', 'h265', 'hevc')) { throw 'UDP 视频纠错需要 -Wan 并选择 H.264 或 H.265。' }
 if ($Wan -and $Codec -eq 'mjpeg') { throw '广域网模式不支持 MJPEG，请选择其他编码。' }
 foreach ($kbps in $TargetKbps, $MaxKbps) {
     if ($kbps -and ($kbps -lt 128 -or $kbps -gt 200000)) { throw '码率请填 0 或 128～200000 的整数。' }
@@ -43,7 +45,10 @@ $start = 'cd ~/k3-remote && sh load-vkms.sh && sudo -n systemd-run --collect --u
 $start += '-p PAMName=k3-remote -E XDG_SESSION_CLASS=background '
 $start += '-p KillMode=mixed -p TimeoutStopSec=12s -p OpenFile=/dev/uinput:keyboard -p OpenFile=/dev/uinput:mouse -p User="$(id -un)" -p SupplementaryGroups=video -p WorkingDirectory="$PWD" "$PWD/k3-remote" ' + $address
 $start += " $($Resolution.ToLowerInvariant()) $Fps $($Codec.ToLowerInvariant())"
-if ($Wan) { $start += " wan $TargetKbps $MaxKbps" }
+if ($Wan) {
+    $transport = if ($Udp) { 'udp' } else { 'wan' }
+    $start += " $transport $TargetKbps $MaxKbps"
+}
 $start += ' && { for i in $(seq 1 50); do ss -H4ltn "sport = :5733" | grep -q LISTEN && break; sleep 0.1; done; }'
 ssh $Board $start
 if ($LASTEXITCODE) { throw '启动失败，请检查板端部署和服务状态。' }

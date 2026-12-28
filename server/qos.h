@@ -11,12 +11,16 @@ struct Qos {
     uint64_t start, acked, cooldown;
     uint64_t best, recent, epoch, delay;
     uint64_t active_until, last_frame;
+    uint64_t decoded, last_refresh;
+    uint64_t pending[128];
+    unsigned head, count;
 };
 
 // 每 250 ms 统计一次。持续拥塞时缩减预算，健康回执连续出现后再逐步恢复。
-static int adapt(struct Qos *q, VencRcAttr *rc, uint64_t now, const struct tcp_info *info)
+static int adapt(struct Qos *q, VencRcAttr *rc, uint64_t now, uint64_t total)
 {
-    int delivered = (info->tcpi_bytes_acked - q->acked) * 8000 / (now - q->start);
+    uint64_t throughput = (total - q->acked) * 8000 / (now - q->start);
+    int delivered = throughput > 200000 ? 200000 : (int)throughput;
     // 降帧后每帧可分配的字节数增加，相应留出一个帧周期的传输时间。
     int extra = q->delay ? (int)((q->delay - q->best) / 1000) : 0;
     extra -= 1000 / q->rate - 1000 / q->fps;
@@ -68,7 +72,7 @@ static int adapt(struct Qos *q, VencRcAttr *rc, uint64_t now, const struct tcp_i
     q->skipped = 0;
     q->delay = 0;
     q->start = now;
-    q->acked = info->tcpi_bytes_acked;
+    q->acked = total;
     return 0;
 }
 
@@ -77,7 +81,7 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now, int same)
 {
     struct tcp_info info = {0};
     socklen_t size = sizeof info;
-    if (getsockopt(3, IPPROTO_TCP, TCP_INFO, &info, &size)) return -errno;
+    if (!video_token && getsockopt(3, IPPROTO_TCP, TCP_INFO, &info, &size)) return -errno;
     if (!q->start) {
         q->epoch = now;
         q->start = now;
@@ -92,11 +96,25 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now, int same)
     int idle = now > q->active_until;
     uint64_t active_until = now + (q->fps < 20 ? 2000000 / q->fps : 100000);
     if (!same) q->active_until = active_until;
-    uint64_t delay;
-    while (recv(4, &delay, sizeof delay, MSG_DONTWAIT) == sizeof delay) {
+    struct FrameReport report;
+    int refresh = 0;
+    while (recv(4, &report, sizeof report, MSG_DONTWAIT) == sizeof report) {
+        uint64_t delay = report.delay;
         if (!delay) {
             q->active_until = active_until;
             continue;
+        }
+        if (video_token) {
+            if (delay == UINT64_MAX) {
+                if (now - q->last_refresh >= 250000) refresh = 1;
+                continue;
+            }
+            if (!q->decoded) q->acked = report.decoded;
+            q->decoded = report.decoded;
+            while (q->count && q->pending[q->head] <= report.pts) {
+                q->head = (q->head + 1) % 128;
+                --q->count;
+            }
         }
         // 同一窗口用最快的回执排除单个大帧的影响。
         if (!q->best || delay < q->best) q->best = delay;
@@ -104,8 +122,16 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now, int same)
         if (!q->delay || delay < q->delay) q->delay = delay;
     }
     if (now - q->start >= 250000) {
-        int ret = adapt(q, rc, now, &info);
+        int ret = adapt(q, rc, now, video_token ? q->decoded : info.tcpi_bytes_acked);
         if (ret) return ret;
+    }
+    if (refresh) {
+        q->last_refresh = q->last_frame = now;
+        q->count = 0;
+        int ret = VENC_SetForceIDR(0);
+        if (ret) return ret;
+        fprintf(stderr, "UDP 请求关键帧\n");
+        return 1;
     }
     if (now > q->active_until) {
         // 同一 FB 也能原地更新，每隔 250 ms 仍提交一次，兼顾音画校时。
@@ -115,6 +141,21 @@ static int select_frame(struct Qos *q, VencRcAttr *rc, uint64_t now, int same)
         q->credit += q->rate;
         if (q->credit < q->fps) return 0;
         q->credit -= q->fps;
+    }
+    if (video_token) {
+        // 只跟踪实际提交过的帧。降帧或静止期间的空档不算作等待回执的时间。
+        if (q->count && now - q->last_frame < 180000 &&
+            now > q->pending[q->head] + q->best + 40000) {
+            ++q->skipped;
+            return 0;
+        }
+        if (q->count == 128) {
+            q->head = (q->head + 1) % 128;
+            --q->count;
+        }
+        q->pending[(q->head + q->count++) % 128] = now;
+        q->last_frame = now;
+        return 1;
     }
     // 本地 TCP 可能已经把数据送入路由器的队列，同时限制未发送和未确认的字节数。
     int outstanding;

@@ -109,7 +109,7 @@ def capture_drm():
             # 编码器的 fd 3 发送视频，fd 4 接收会话进程测得的采集至解码回执延迟。
             encoder = sp.Popen(["sh", "-c", 'exec "$@" 4>&3 3>&1 1>&2', "sh",
                                 "./k3-venc", size, fps, codec, *rates],
-                               stdin=source, pass_fds=(3,))
+                               stdin=source, pass_fds=(3, 5) if len(rates) == 3 else (3,))
             try:
                 refresh = time.monotonic() + 2
                 while not stopping:

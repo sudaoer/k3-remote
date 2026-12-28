@@ -16,6 +16,7 @@ struct Settings {
     bool fullscreen = false;
     bool wan = false;
     int targetKbps = 0, maxKbps = 0;
+    bool udp = false;
 };
 
 inline bool validBoardName(const std::wstring &name) {
@@ -36,6 +37,8 @@ inline std::wstring validateSettings(const Settings &s) {
     if (s.codec != L"h264" && s.codec != L"h265" && s.codec != L"vp8" &&
         s.codec != L"vp9" && s.codec != L"mjpeg")
         return L"请选择视频编码。";
+    if (s.wan && s.udp && s.codec != L"h264" && s.codec != L"h265")
+        return L"请选择 H.264、H.265 或取消勾选 UDP 视频纠错。";
     if (s.codec == L"vp8" && !valid_codec(K3_VP8, s.width, s.height))
         return L"VP8 的宽和高都不能超过 2048。";
     if (!valid_mode(s.width, s.height, s.fps)) {
@@ -111,6 +114,7 @@ inline Settings loadSettings(std::wstring board = L"") {
         std::wistringstream values(buffer);
         if (values >> s.width >> s.height >> s.fps >> s.codec >> s.fullscreen &&
             ((values >> std::ws).eof() || values >> s.wan >> s.targetKbps >> s.maxKbps) &&
+            ((values >> std::ws).eof() || values >> s.udp) &&
             validateSettings(s).empty()) return s;
     }
     return Settings{board};
@@ -120,7 +124,7 @@ inline void saveSettings(const Settings &s) {
     if (!validateSettings(s).empty()) return;
     std::wostringstream values;
     values << s.width << L' ' << s.height << L' ' << s.fps << L' ' << s.codec << L' ' << s.fullscreen
-           << L' ' << s.wan << L' ' << s.targetKbps << L' ' << s.maxKbps;
+           << L' ' << s.wan << L' ' << s.targetKbps << L' ' << s.maxKbps << L' ' << s.udp;
     auto write = [](const wchar_t *key, const wchar_t *name, const std::wstring &value) {
         return RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, value.c_str(),
                                DWORD((value.size() + 1) * sizeof(wchar_t)));

@@ -8,6 +8,11 @@
 // DRM 与编码器之间用时间戳最高位标记本次采样未观察到主平面切换。
 #define K3_SAME_FB (UINT64_C(1) << 63)
 
+// 会话进程到编码器的本地通知。延迟 0 表示输入活动，UINT64_MAX 表示请求关键帧。
+struct FrameReport {
+    uint64_t delay, decoded, pts;
+};
+
 enum VideoCodec {
     K3_INVALID = 0, K3_H264 = 1, K3_HEVC = 2, K3_VP8 = 3, K3_VP9 = 4, K3_MJPEG = 5
 };
