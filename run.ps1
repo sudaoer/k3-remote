@@ -56,8 +56,10 @@ try {
     & "$PSScriptRoot/client/K3Remote.exe" $address @options | Out-Host
     $result = $LASTEXITCODE
 } finally {
-    ssh $Board 'sudo -n systemctl stop k3-remote'
-    if ($LASTEXITCODE) { Write-Warning '请在板端检查 k3-remote 服务是否已停止。' }
+    if (!$Wan) {
+        ssh $Board 'sudo -n systemctl stop k3-remote'
+        if ($LASTEXITCODE) { Write-Warning '请在板端检查 k3-remote 服务是否已停止。' }
+    }
 }
 exit $result
 

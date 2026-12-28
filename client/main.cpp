@@ -778,7 +778,7 @@ int wmain(int argc, wchar_t **argv) {
     WSACleanup();
     if (gui) {
         std::wstring log;
-        if (!stopService(settings.board, log)) {
+        if (!settings.wan && !stopService(settings.board, log)) {
             MessageBoxW(nullptr, log.c_str(), L"K3 远程显示器", MB_ICONWARNING);
             return 1;
         }

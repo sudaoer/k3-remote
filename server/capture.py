@@ -134,6 +134,9 @@ def capture_drm():
                     encoder.kill()
                     encoder.wait()
                 reader.wait(timeout=4)
+            # 异常退出可能只发送了半帧，不能在该字节流上继续拼接新终端的画面。
+            if rates and encoder.returncode:
+                return
 
 
 signal.signal(signal.SIGTERM, stop)

@@ -72,9 +72,14 @@ static void session(int fd, int audio)
                               {target_kbps ? audio : -1, POLLIN, 0}};
     unsigned char packet[8];
     uint64_t feedback;
+    uint64_t last_feedback = now_us();
     size_t used = 0, received = 0;
     int mapped = 0;
     while (!stopping && waitpid(encoder, NULL, WNOHANG) == 0) {
+        if (target_kbps && now_us() - last_feedback > 12000000) {
+            fprintf(stderr, "解码回执超时，关闭广域网会话。\n");
+            break;
+        }
         int ready = poll(client, 3, 250);
         if (!ready)
             continue;
@@ -98,9 +103,12 @@ static void session(int fd, int audio)
             if (n <= 0) break;
             received += n;
             if (received == sizeof feedback) {
-                uint64_t delay = now_us() - be64toh(feedback);
-                if (delay < 30000000)
+                uint64_t now = now_us();
+                uint64_t delay = now - be64toh(feedback);
+                if (delay < 12000000) {
+                    last_feedback = now;
                     send(layout[0], &delay, sizeof delay, MSG_DONTWAIT | MSG_NOSIGNAL);
+                }
                 received = 0;
             }
         }
@@ -173,6 +181,8 @@ int main(int argc, char **argv)
     while (!stopping) {
         struct sockaddr_in peer, other;
         socklen_t size = sizeof peer;
+        struct pollfd pending = { .fd = listener, .events = POLLIN };
+        if (target_kbps && poll(&pending, 1, 20000) <= 0) break;
         int fd = accept4(listener, (struct sockaddr *)&peer, &size, SOCK_CLOEXEC);
         if (fd < 0) {
             if (errno == EINTR)
@@ -180,12 +190,13 @@ int main(int argc, char **argv)
             perror("accept");
             return 1;
         }
-        struct pollfd pending = { .fd = listener, .events = POLLIN };
-        if (poll(&pending, 1, 3000) > 0) {
+        if (poll(&pending, 1, target_kbps ? 10000 : 3000) > 0) {
             int audio = accept4(listener, (struct sockaddr *)&other, &size, SOCK_CLOEXEC);
             if (audio >= 0) {
-                if (peer.sin_addr.s_addr == other.sin_addr.s_addr)
+                if (peer.sin_addr.s_addr == other.sin_addr.s_addr) {
                     session(fd, audio);
+                    if (target_kbps) stopping = 1;
+                }
                 close(audio);
             }
         }
