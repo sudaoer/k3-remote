@@ -44,11 +44,11 @@
 
 点击画面后，客户端捕获键鼠并将指针限制在画面内。按 **Ctrl+Alt** 释放键鼠，连接保持打开。切换全屏或切换到其他窗口也会释放键鼠，再次点击画面即可继续控制。
 
-局域网默认使用 **相对模式**，按鼠标移动的距离和方向控制远端指针，适合需要连续转动视角的游戏。广域网 TCP 和 UDP 默认使用 **绝对模式**，将鼠标在画面中的位置映射到远端桌面。
+局域网默认使用 **相对模式**，按鼠标移动的距离和方向控制远端指针，光标由 K3 合成进视频画面。广域网 TCP 和 UDP 默认使用 **绝对模式**，将鼠标在画面中的位置映射到远端桌面，光标由 Windows 客户端绘制。
 
-按 **Ctrl+Alt** 释放键鼠，右键单击窗口标题栏，在 **鼠标模式** 中选择 **绝对模式** 或 **相对模式**，再点击画面即可继续控制。选择在本次连接内有效，重新连接时恢复默认值。
+按 **Ctrl+Alt** 释放键鼠，右键单击窗口标题栏，在 **鼠标模式** 中选择 **绝对模式** 或 **相对模式**，再点击画面即可继续控制。光标绘制方式随鼠标模式一起切换，无需重新连接。重新连接时恢复默认值。
 
-升级时请同时更新 Windows 客户端和板端程序，运行 `.\deploy.ps1` 后重新登录 LXQt。使用独立光标的桌面请保留 `-LocalCursor` 参数。
+升级时请同时更新 Windows 客户端和板端程序，运行 `.\deploy.ps1`。保存桌面工作后重启 SDDM 或重启板子，使登录界面和新登录的 LXQt 桌面使用更新后的光标配置。
 
 H.264、H.265、VP8 和 VP9 使用受限可变码率（CVBR）。默认局域网模式的目标码率以 1920×1080、60 帧/秒的 20 Mbps 为基准，按像素数和帧率计算，码率上限为目标的两倍。例如默认模式为 8/16 Mbps，3840×2160、60 帧/秒为 80/160 Mbps。H.264 和 H.265 的 QP 范围为 22～51，VP8 和 VP9 使用编码器默认量化范围。MJPEG 逐帧编码为独立的 JPEG 图像，使用硬件默认质量，带宽随画面内容变化，可能显著高于其他编码。
 
@@ -90,13 +90,11 @@ ssh k3 'sudo systemctl stop k3-remote'
 
 广域网图形桌面连续多次采样没有观察到主平面切换时，按约 250 ms 的间隔保留刷新，用于原地修改的内容和音画校时。检测到主平面切换或收到键鼠输入后恢复活动采样。TTY 沿用原有采集节奏。
 
-### 可选的本地光标
+## 光标绘制
 
-默认由 K3 把光标画进视频。若希望广域网下的鼠标移动立即跟手，可在已构建新版本后运行 `.\deploy.ps1 -Board k3-ts -LocalCursor`，保存桌面工作并重新登录 LXQt。此选项仅允许用户桌面使用独立光标平面，SDDM 仍保持软件光标。运行不带 `-LocalCursor` 的部署命令并重新登录即可恢复默认。
+绝对模式下，K3 通过 Wayland 图像复制协议读取光标图像、热点和位置。Windows 在视频区域内单独绘制光标，捕获键鼠时直接使用本地位置，释放后使用 K3 回传的位置。移动光标无需等待网络往返，换形、点击和应用响应仍需等待 K3。参见[独立光标的 4K60、两倍缩放实测](LATENCY.md#vkms-独立光标实测)。
 
-当 wlroots 提供独立光标时，板端通过 Wayland 图像复制协议读取图形、热点和位置。Windows 客户端只在视频区域内绘制光标。绝对模式捕获键鼠时使用本地鼠标位置，相对模式或释放键鼠后使用板端报告的位置。点击和应用响应仍要经过网络。软件光标、隐藏的指针和 TTY 不额外绘制本地形状。局域网连接会请求合成器把光标画进主平面。与其他采集程序争用光标时，若无法建立软件光标锁，连接可能中断。
-
-独立光标已在 K3 实际 VKMS 桌面通过[4K60、两倍缩放实测](LATENCY.md#vkms-独立光标实测)。绝对模式捕获期间，移动光标无需等待 K3 回传位置。形状改变或指针从隐藏状态重新出现时，仍需等 K3 返回新形状。
+相对模式下，Windows 通过 Raw Input 读取位移，K3 的合成器将光标画进视频主平面。客户端只显示视频。两种模式都遵循远端应用的光标隐藏状态，TTY 不额外绘制鼠标。
 
 ## 声音
 
@@ -133,14 +131,14 @@ ssh k3 'sudo systemctl stop k3-remote'
 ```ini
 WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3
 WLR_WL_DRM_DEVICE=/dev/dri/card1
-WLR_NO_HARDWARE_CURSORS=1
+WLR_NO_HARDWARE_CURSORS=0
 ```
 
 部署脚本同时创建 `/etc/sddm.conf.d/zz-k3-remote.conf`，保留 Bianbu 默认的登录界面环境变量。若同名文件内容与项目配置不符，部署会停止。登录界面配置在下次启动 SDDM 时生效，用户桌面配置在下次登录时生效。
 
 ```ini
 [General]
-GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3, WLR_WL_DRM_DEVICE=/dev/dri/card1, WLR_NO_HARDWARE_CURSORS=1
+GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3, WLR_WL_DRM_DEVICE=/dev/dri/card1, WLR_NO_HARDWARE_CURSORS=0
 ```
 
 构建脚本根据板端正在运行的内核选择源码和头文件。可用 `ssh k3 'uname -rv'` 核对版本。
@@ -178,7 +176,8 @@ ssh k3 'systemctl is-active k3-vkms sddm'
 - 音频包以 64 位首样本时间戳估值和 64 位发送时间戳开头。`K3R4` 随后为 960 字节 PCM，广域网随后为 16 位负载长度和对应的 Opus 数据。Opus 首样本时间戳已扣除编码器预读时长。
 - `K3R6` 音频数据报先写 64 位会话随机数、64 位零值和 32 位包序号，再写当前音频包及可选的上一连续包。单个 Opus 负载最多 550 字节，接收端先用副本补缺，再递交当前包。播放队列最多保留 8 包，跳过已等待超过 80 ms 的数据。
 - `K3R5` 回执为 64 位采集时间戳，每 50 ms 最多一次。`K3R6` 回执另附 64 位累计有效视频字节数，每 15 ms 最多一次，额外用时间戳 0 请求关键帧。
-- 图形会话通过 `wlr-randr --custom-mode` 设置显示模式，并通过 `wlr-randr --json` 获取鼠标映射。默认 `WLR_NO_HARDWARE_CURSORS=1` 让 wlroots 把光标合成到主平面。光标消息复用第二条 TCP 连接，18 字节头的首时间戳和末尾 16 位字段均为 0，中间 64 位字段为消息字节数。广域网独立光标的类型 0 为隐藏，类型 1 为宽、高、热点 X 和 Y（各 16 位）及预乘 Alpha 的 BGRA 像素，类型 2 为位置 X 和 Y（各有符号 32 位）。
+- 图形会话通过 `wlr-randr --custom-mode` 设置显示模式，并通过 `wlr-randr --json` 获取鼠标映射。切换鼠标模式时，客户端发送类型 5 的 8 字节输入包，第二字节为 0 表示绝对模式，1 表示相对模式。板端切换 Wayland 采集会话，仅在相对模式启用 `PAINT_CURSORS`。
+- 光标消息复用第二条 TCP 连接，18 字节头的首时间戳和末尾 16 位字段均为 0，中间 64 位字段为消息字节数。类型 0 为隐藏，类型 1 为宽、高、热点 X 和 Y（各 16 位）及预乘 Alpha 的 BGRA 像素，类型 2 为位置 X 和 Y（各有符号 32 位）。
 - `k3-drm` 通过 DRM GETFB2 获取 VKMS 主平面，用 PRIME 导出线性 XR24 或 AR24 帧缓冲。它通过 Unix 套接字把 DMA-BUF 描述符交给普通用户进程 `k3-venc`，由 MPP 直接提交给 VPU，CPU 无需复制原始图像。仅 `k3-drm` 获得 CAP_SYS_ADMIN。
 - 图形会话与 TTY 共用 DMA-BUF 零拷贝路径。MPP 按每行 `宽 × 4` 字节读取 BGRA，提交帧与提取码流并行，采集时间戳由 VPU 随码流返回。切换终端时保持网络连接，按新尺寸重建编码通道。握手尺寸用于窗口和桌面输入映射，客户端按解码帧的实际尺寸绘制。
 - systemd 打开两个 /dev/uinput 文件描述符，交给普通用户运行的板端程序。K3 Remote Keyboard 和 K3 Remote Mouse 通过 Linux 输入子系统进入当前座席。键盘按物理键位映射。绝对模式用类型 1 的输入包发送视频像素坐标，板端按桌面布局映射到 `ABS_X` 和 `ABS_Y`。相对模式通过 Windows Raw Input 读取位移，用类型 4 的输入包发送两个有符号 16 位分量，板端注入 `REL_X` 和 `REL_Y`。两种输入包均为 8 字节。物理键鼠和远端共享焦点和指针。

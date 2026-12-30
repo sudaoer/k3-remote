@@ -13,6 +13,13 @@ import threading
 import time
 
 
+def connect_display() -> socket.socket:
+    display = socket.socket(socket.AF_UNIX)
+    display.settimeout(2)
+    display.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], "wayland-0"))
+    return display
+
+
 def words(*args: int) -> bytes:
     return struct.pack(f"={len(args)}I", *args)
 
@@ -63,7 +70,7 @@ class Display:
         self.free: list[int] = []
         self.watcher = self.images = self.seat = self.pointer = 0
         self.entered = False
-        self.locking = False
+        self.output = 0
         self.emit = emit
         self.location = (0, 0)
         self.displayed = b""
@@ -144,12 +151,10 @@ class Display:
             available = bool(struct.unpack("=I", data)[0] & 1)
             if not available and self.pointer:
                 self.pointer = 0
-                if not self.locking:
+                if self.watcher:
                     raise ValueError("指针已断开")
             if available and not self.pointer:
                 self.pointer = self.new(self.seat, 0)
-                if self.locking and not self.watcher:
-                    self.watcher = self.new(self.manager, 1, self.source, self.pointer)
         if obj == self.watcher:
             if op in (0, 1):
                 self.entered = op == 0
@@ -202,29 +207,16 @@ class Display:
             self.emit(shape)
             self.displayed = shape
 
-    def lock(self) -> None:
-        self.locking = True
+    def set_mode(self, relative: bool) -> None:
+        # wlroots 以第一个输出采集会话的 PAINT_CURSORS 标志决定合成方式。
+        # 在同一次写入中先销毁再创建，避免中途恢复全屏直接送显。
         self.deadline = time.monotonic() + 2
-        session = self.new(self.manager, 0, self.source, 1)  # PAINT_CURSORS
-        if self.pointer and not self.watcher:
-            self.watcher = self.new(self.manager, 1, self.source, self.pointer)
-        sync = self.new(1, 0)
-        active = False
-        while True:
-            try:
-                obj, op, _ = self.event()
-            except TimeoutError as exc:
-                raise RuntimeError("未能确认软件光标锁生效") from exc
-            if obj == session and op == 5:
-                raise RuntimeError("合成光标会话已停止")
-            if obj == sync:
-                sync = 0
-            if not sync and not self.entered and not active:
-                self.deadline = 0
-                active = True
-                self.show(b"\0")
-            if active and self.entered:
-                raise RuntimeError("当前桌面有其他采集会话占用光标")
+        destroy = packet(self.output, 1, b"") if self.output else b""
+        self.output = self.allocate()
+        self.conn.sendall(destroy + packet(self.manager, 0, words(self.output, self.source, int(relative))))
+        for obj, op, _ in self.synced():
+            if obj == self.output and op == 5:
+                raise RuntimeError("输出采集会话已停止")
 
     @contextmanager
     def buffer(self, w: int, h: int, fmt: int) -> Iterator[tuple[int, mmap.mmap]]:
@@ -281,12 +273,6 @@ class Display:
     def watch(self) -> None:
         if not self.shm or not self.pointer:
             raise ValueError("图形会话尚无指针或共享内存")
-        # 保持 Virtual-1 合成，防止全屏应用的缓冲区绕过合成器直接送显。
-        # 不设置 PAINT_CURSORS，独立光标仍由下方的光标会话采集。
-        output = self.new(self.manager, 0, self.source, 0)
-        for obj, op, _ in self.synced():
-            if obj == output and op == 5:
-                raise ValueError("输出采集会话已停止")
         self.show(b"\0")
         while True:
             self.deadline = 0
@@ -319,31 +305,21 @@ class Display:
 
 
 @contextmanager
-def cursor_session(enabled: bool, send: Callable[[bytes], None] | None) -> Iterator[threading.Thread | None]:
-    if not enabled:
-        yield None
-        return
+def cursor_session(conn: socket.socket, send: Callable[[bytes], None]) -> Iterator[threading.Thread]:
     ready = threading.Event()
     closing = threading.Event()
 
     def emit(data: bytes) -> None:
-        if send:
-            send(data)
+        send(data)
         ready.set()
 
-    with socket.socket(socket.AF_UNIX) as conn:
+    with conn:
         conn.settimeout(2)
-        conn.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], "wayland-0"))
         display = Display(conn, b"Virtual-1", emit)
 
         def run() -> None:
             try:
-                if send:
-                    try:
-                        display.watch()
-                    except (ValueError, TimeoutError) as exc:
-                        print(exc, file=sys.stderr)
-                display.lock()
+                display.watch()
             except (OSError, EOFError, RuntimeError, ValueError) as exc:
                 if not closing.is_set():
                     print(exc, file=sys.stderr)
@@ -363,5 +339,10 @@ def cursor_session(enabled: bool, send: Callable[[bytes], None] | None) -> Itera
             except OSError:
                 pass
             worker.join()
-            if send:
-                send(b"\0")
+            send(b"\0")
+
+
+if __name__ == "__main__":
+    # 以登录界面的身份连接合成器，将连接交回采集进程。
+    with connect_display() as display, socket.socket(fileno=1) as sender:
+        socket.send_fds(sender, [b"1"], [display.fileno()])

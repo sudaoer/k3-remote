@@ -1,4 +1,4 @@
-param([string]$Board = 'k3', [switch]$LocalCursor)
+param([string]$Board = 'k3')
 $ErrorActionPreference = 'Stop'
 
 $files = @(
@@ -22,7 +22,6 @@ if ($LASTEXITCODE) {
     ssh $Board "rm -f $stage/* && rmdir $stage"
     throw '上传板端文件失败'
 }
-$cursor = if ($LocalCursor) { 'local' } else { 'composited' }
-Get-Content -Raw -LiteralPath "$PSScriptRoot/deploy.sh" | ssh $Board "tr -d '\r' | sh -s -- install $stage $cursor"
+Get-Content -Raw -LiteralPath "$PSScriptRoot/deploy.sh" | ssh $Board "tr -d '\r' | sh -s -- install $stage"
 if ($LASTEXITCODE) { throw '部署 K3 Remote 失败' }
-Write-Host '已部署 K3 Remote。用户桌面配置在下次登录时生效，首次安装或更新内核模块后请重启板子。'
+Write-Host '已部署 K3 Remote。登录界面配置在下次启动 SDDM 时生效，用户桌面配置在下次登录时生效。首次安装或更新内核模块后请重启板子。'

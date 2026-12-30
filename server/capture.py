@@ -1,6 +1,8 @@
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import struct
@@ -10,7 +12,7 @@ import time
 import threading
 
 from audio import send_packet, stream_audio
-from k3_cursor import cursor_session
+from k3_cursor import Display, connect_display, cursor_session
 
 resolution, fps, codec, *rates = sys.argv[1:]
 stopping = False
@@ -37,15 +39,13 @@ def seat():
     if uid == str(os.getuid()):
         prefix = []
         # 按 Wayland 套接字选择合成器，避免误选嵌套会话。
-        with socket.socket(socket.AF_UNIX) as display:
-            display.settimeout(2)
-            try:
-                display.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], "wayland-0"))
-            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
-                return None
-            pid, user, _ = struct.unpack("iII", display.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            if user != os.getuid():
-                return None
+        try:
+            with connect_display() as display:
+                pid, user, _ = struct.unpack("iII", display.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if user != os.getuid():
+                    return None
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+            return None
     elif uid == query("id", "-u", "sddm"):
         prefix = ["sudo", "-n", "runuser", "-u", "sddm", "-G", "video", "--"]
         labwc = sp.run(["pgrep", "-u", uid, "-x", "labwc"], capture_output=True, text=True)
@@ -57,9 +57,18 @@ def seat():
     command = prefix + ["env", "XDG_RUNTIME_DIR=/run/user/" + uid, "WAYLAND_DISPLAY=wayland-0"]
     if sp.run(command + ["wlr-randr"], stdout=sp.DEVNULL, timeout=3).returncode:
         return None
-    cursor = Path(os.environ["XDG_RUNTIME_DIR"]) / "k3-remote.cursor"
-    independent = uid == str(os.getuid()) and cursor.is_file() and cursor.read_text() == session
-    return pid, command, independent
+    return pid, command, bool(prefix)
+
+
+def greeter_display(command):
+    receiver, sender = socket.socketpair()
+    with receiver:
+        with sender, Path("k3_cursor.py").open("rb") as script:
+            sp.run(command + ["python3", "-"], stdin=script, stdout=sender, check=True, timeout=3)
+        _, fds, _, _ = socket.recv_fds(receiver, 1, 1)
+        if not fds:
+            raise RuntimeError("无法连接登录界面的合成器")
+        return socket.socket(fileno=fds[0])
 
 
 def output(command, op):
@@ -88,13 +97,14 @@ def capture_drm():
     os.write(3, geometry)
     active = None
     resume = False
+    relative = not rates
 
     def configure(*, opening=False):
         nonlocal active, geometry, resume
         try:
             current = seat()
-            # 等独立光标会话锁定合成后再提交模式，让静止的全屏窗口也更新首帧。
-            if opening and current and current[2] and rates:
+            # 先锁定合成再提交模式，让静止的全屏窗口也更新首帧。
+            if opening and current:
                 active = current
                 resume = True
                 return
@@ -118,16 +128,24 @@ def capture_drm():
         configure(opening=True)
         graphical = active is not None
         session = active
-        cursor_active = graphical and session[2]
         size = resolution if graphical else tty_size()
         source, sink = socket.socketpair(type=socket.SOCK_SEQPACKET)
         sink.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        # 仅 DRM 读取进程需要 GETFB2 权限。
-        with source, sink, cursor_session(cursor_active, send_cursor if rates else None) as cursor:
-            if cursor and rates:
+        with source, sink, ExitStack() as resources:
+            cursor = None
+            if graphical:
+                _, command, greeter = session
+
+                def connect():
+                    return greeter_display(command) if greeter else connect_display()
+
+                screen = Display(resources.enter_context(connect()), b"Virtual-1", send_cursor)
+                screen.set_mode(relative)
+                cursor = resources.enter_context(cursor_session(connect(), send_cursor))
                 configure()
                 if active != session:
                     continue
+            # 仅 DRM 读取进程需要 GETFB2 权限。
             reader = sp.Popen([
                 "sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                 "-p", f"User={os.getuid()}", "-p", "SupplementaryGroups=video",
@@ -143,13 +161,26 @@ def capture_drm():
             try:
                 refresh = time.monotonic() + 2
                 while not stopping:
-                    time.sleep(.1)
+                    readable, _, _ = select.select([6], [], [], .1)
                     if terminal.read_text() != previous:
                         active = None
                         resume = True
                         break
                     if reader.poll() is not None or encoder.poll() is not None:
                         return
+                    if readable:
+                        mode = os.read(6, 1)
+                        if not mode:
+                            return
+                        relative = mode == b"\1"
+                        if graphical:
+                            screen.set_mode(relative)
+                            # 解除软件合成后，重新提交显示模式以恢复 VKMS 光标平面。
+                            if not relative:
+                                resume = True
+                                configure()
+                                if active != session:
+                                    break
                     if cursor and not cursor.is_alive():
                         if seat() == session:
                             return

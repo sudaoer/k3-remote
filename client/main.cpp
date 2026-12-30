@@ -476,13 +476,15 @@ static void captureInput(HWND window) {
     }
 }
 
-static void setMouseMode(HWND window, UINT mode) {
-    relativeMouse = mode == relativeMode;
+static void setMouseMode(HWND window, UINT mode, bool initial = false) {
     CheckMenuRadioItem(GetSystemMenu(window, FALSE), absoluteMode, relativeMode, mode, MF_BYCOMMAND);
-    if (captured == window) {
-        if (confineMouse(window)) remoteCursor.update(window);
-        else releaseInput(window);
-    }
+    bool relative = mode == relativeMode;
+    if (relativeMouse == relative) return;
+    relativeMouse = relative;
+    if (initial) return;
+    remoteCursor.clear();
+    event(window, 5, relativeMouse, 0);
+    if (captured == window && !confineMouse(window)) releaseInput(window);
 }
 
 struct WindowShape {
@@ -792,7 +794,7 @@ static void setupSystemMenu(HWND window) {
     AppendMenuW(modes, MF_STRING, absoluteMode, L"绝对模式");
     AppendMenuW(modes, MF_STRING, relativeMode, L"相对模式");
     InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_POPUP, reinterpret_cast<UINT_PTR>(modes), L"鼠标模式");
-    setMouseMode(window, wan ? absoluteMode : relativeMode);
+    setMouseMode(window, wan ? absoluteMode : relativeMode, true);
     HMENU terminals = CreatePopupMenu();
     for (int i = 0; i < 12; ++i) {
         wchar_t label[16];

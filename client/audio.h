@@ -239,12 +239,13 @@ static void playAudio(SOCKET socket, const std::atomic<int64_t>& offsetUs, bool 
             if (!opus.readUdp()) return;
             pts = opus.previousPts;
         } else {
-            if (!receiveAll(socket, &packet, wan ? 18 : sizeof packet)) return;
+            if (!receiveAll(socket, &packet, 18)) return;
             pts = _byteswap_uint64(packet.timestamp);
-            if (wan && !pts && !packet.length()) {
+            if (!pts && !packet.length()) {
                 if (!receiveCursor(socket, _byteswap_uint64(packet.sent))) return;
                 continue;
             }
+            if (!wan && !receiveAll(socket, packet.data + 2, sizeof packet.data - 2)) return;
             if (wan && !opus.read(socket, packet.length(), pts, _byteswap_uint64(packet.sent))) return;
         }
         if (wan) {

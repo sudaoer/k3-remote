@@ -28,11 +28,11 @@ static void stop(int sig)
     stopping = 1;
 }
 
-static void stream(int fd, int layout, int audio, int udp, const char *token)
+static void stream(int fd, int layout, int audio, int udp, int mouse, const char *token)
 {
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1 ||
         dup2(fd, STDOUT_FILENO) < 0 || dup2(layout, 3) < 0 || dup2(audio, 4) < 0 ||
-        (udp >= 0 && dup2(udp, 5) < 0))
+        (udp >= 0 && dup2(udp, 5) < 0) || dup2(mouse, 6) < 0)
         _exit(1);
     execlp("python3", "python3", "capture.py", resolution, rate, codec,
            target_kbps, max_kbps, token, (char *)NULL);
@@ -86,15 +86,23 @@ static void session(int fd, int audio, int udp)
         fprintf(stderr, "无法建立 UDP 视频通道。\n");
         return;
     }
-    int layout[2];
+    int layout[2], mouse[2];
     // 正向接收桌面布局，反向向编码器传递解码反馈。
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, layout))
         return;
+    // 布局通道的反向数据由编码器读取，鼠标模式单独交给采集进程。
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, mouse)) {
+        close(layout[0]);
+        close(layout[1]);
+        return;
+    }
     pid_t encoder = fork();
     if (!encoder)
-        stream(fd, layout[1], audio, udp, udp_video ? token : NULL);
+        stream(fd, layout[1], audio, udp, mouse[1], udp_video ? token : NULL);
     close(layout[1]);
+    close(mouse[1]);
     if (encoder < 0) {
+        close(mouse[0]);
         close(layout[0]);
         perror("fork");
         return;
@@ -106,7 +114,7 @@ static void session(int fd, int audio, int udp)
     size_t report_size = udp_video ? 16 : 8;
     uint64_t last_feedback = now_us(), last_input = 0;
     size_t used = 0, received = 0;
-    int mapped = 0;
+    int mapped = 0, relative = !target_kbps;
     while (!stopping && waitpid(encoder, NULL, WNOHANG) == 0) {
         if (target_kbps && now_us() - last_feedback > 12000000) {
             fprintf(stderr, "解码回执超时，关闭广域网会话。\n");
@@ -157,7 +165,13 @@ static void session(int fd, int audio, int udp)
             break;
         used += n;
         if (used == sizeof packet) {
-            if (mapped) {
+            if (packet[0] == 5) {
+                if (packet[1] <= 1 && packet[1] != relative) {
+                    relative = packet[1];
+                    if (send(mouse[0], packet + 1, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
+                        break;
+                }
+            } else if (mapped) {
                 input_event(packet, width, height);
                 if (target_kbps && now_us() - last_input >= 50000) {
                     struct FrameReport activity = {0};
@@ -169,6 +183,7 @@ static void session(int fd, int audio, int udp)
         }
     }
     input_release();
+    close(mouse[0]);
     shutdown(fd, SHUT_RDWR);
     shutdown(audio, SHUT_RDWR);
     if (waitpid(encoder, NULL, WNOHANG) == 0) {

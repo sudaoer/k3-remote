@@ -12,15 +12,25 @@ modules="drm_shmem_helper.ko vkms.ko load-vkms.sh"
 scripts="output.py capture.py audio.py"
 devices=WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3
 gpu=WLR_WL_DRM_DEVICE=/dev/dri/card1
-cursor=WLR_NO_HARDWARE_CURSORS=1
+cursor=WLR_NO_HARDWARE_CURSORS=0
+legacy_cursor=WLR_NO_HARDWARE_CURSORS=1
 sddm="[General]
-GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, $devices, $gpu, $cursor"
+GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, $devices, $gpu"
+
+is_legacy_greeter() {
+    [ -f "$greeter" ] && [ ! -L "$greeter" ] && {
+        printf '# K3-Remote\n%s, %s\n' "$sddm" "$legacy_cursor" | cmp -s - "$greeter" ||
+        printf '%s, %s\n' "$sddm" "$legacy_cursor" | cmp -s - "$greeter"
+    }
+}
+
+greeter_config() {
+    printf '# K3-Remote\n%s, %s\n' "$sddm" "$cursor"
+}
 
 is_k3_greeter() {
-    [ -f "$greeter" ] && [ ! -L "$greeter" ] && {
-        printf '# K3-Remote\n%s\n' "$sddm" | cmp -s - "$greeter" ||
-        printf '%s\n' "$sddm" | cmp -s - "$greeter"
-    }
+    is_legacy_greeter && return 0
+    [ -f "$greeter" ] && [ ! -L "$greeter" ] && greeter_config | cmp -s - "$greeter"
 }
 
 has_server() {
@@ -52,7 +62,7 @@ remove_legacy_environment() {
     [ -f "$file" ] && [ ! -L "$file" ] || return 0
     # 旧版在 LXQt 模板中插入设备列表，并取消另外两行的注释。
     settings=$(grep -E '^(WLR_DRM_DEVICES|WLR_WL_DRM_DEVICE|WLR_NO_HARDWARE_CURSORS)=' "$file" || :)
-    [ "$settings" = "$(printf '%s\n' "$devices" "$gpu" "$cursor")" ] || return 0
+    [ "$settings" = "$(printf '%s\n' "$devices" "$gpu" "$legacy_cursor")" ] || return 0
     sed -i -e '/^WLR_DRM_DEVICES=/d' -e '/^WLR_WL_DRM_DEVICE=/s/^/# /' \
         -e '/^WLR_NO_HARDWARE_CURSORS=/s/^/# /' "$file"
 }
@@ -189,9 +199,6 @@ remove_legacy_pointer
 sudo -n tee "$dir/session/lxqt-session" >/dev/null <<'SESSION'
 #!/bin/sh
 export PATH="${PATH#/usr/local/lib/k3-remote/session:}"
-if [ "${WLR_NO_HARDWARE_CURSORS:-1}" = 0 ] && [ -n "${XDG_SESSION_ID:-}" ]; then
-    printf '%s' "$XDG_SESSION_ID" > "$XDG_RUNTIME_DIR/k3-remote.cursor"
-fi
 if [ -f "$XDG_RUNTIME_DIR/k3-remote.mode" ]; then
     timeout -k 1 6 python3 "$HOME/k3-remote/output.py" session ||
         echo "K3 远程桌面未能确认显示模式，继续启动 LXQt" >&2
@@ -199,12 +206,11 @@ fi
 exec /usr/bin/lxqt-session "$@"
 SESSION
 sudo -n chmod 755 "$dir/session/lxqt-session"
-if [ "${3:-}" = local ]; then cursor=WLR_NO_HARDWARE_CURSORS=0; fi
 printf '%s\n' "$devices" "$gpu" "$cursor" 'PATH=/usr/local/lib/k3-remote/session:$PATH' |
     sudo -n tee "$dir/labwc.env" >/dev/null
 mkdir -p "$(dirname "$envfile")"
 if [ ! -L "$envfile" ]; then ln -s "$dir/labwc.env" "$envfile"; fi
-if [ ! -e "$greeter" ]; then
+if [ ! -e "$greeter" ] || is_legacy_greeter; then
     sudo -n mkdir -p /etc/sddm.conf.d
-    printf '# K3-Remote\n%s\n' "$sddm" | sudo -n tee "$greeter" >/dev/null
+    greeter_config | sudo -n tee "$greeter" >/dev/null
 fi

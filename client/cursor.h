@@ -99,6 +99,13 @@ struct RemoteCursor {
         if (host && !posted) posted = PostMessageW(host, cursorChanged, 0, 0) != FALSE;
     }
 
+    void clear() {
+        shown = {};
+        layer.hide();
+        std::lock_guard guard(lock);
+        latest = {};
+    }
+
     void moveLocal(HWND window, POINT pos, RECT r) {
         const auto &s = shown.image;
         if (s && !layer.show(window, s, r, s->localTransform(pos, r))) layer = {};
@@ -108,12 +115,12 @@ struct RemoteCursor {
         if (host != window) return;
         RECT client{};
         const auto &s = shown.image;
-        if (!s || !GetClientRect(window, &client) || IsRectEmpty(&client) || IsIconic(window)) {
+        if (relativeMouse || !s || !GetClientRect(window, &client) || IsRectEmpty(&client) || IsIconic(window)) {
             layer.hide();
             return;
         }
         RECT r = frameRect(client, width, height);
-        if (captured == window && !relativeMouse) {
+        if (captured == window) {
             POINT p;
             if (GetCursorPos(&p) && ScreenToClient(window, &p)) moveLocal(window, p, r);
             else layer.hide();
@@ -135,7 +142,7 @@ struct RemoteCursor {
         }
         bool changed = state.image != shown.image;
         shown = std::move(state);
-        if (changed || relativeMouse || captured != window) update(window);
+        if (changed || captured != window) update(window);
     }
 
     void close() {

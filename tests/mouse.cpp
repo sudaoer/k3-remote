@@ -20,7 +20,10 @@ static void checkMouseMenu() {
     HWND window = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     assert(window);
+    pendingInput = {{3}};
+    inputOffset = 0;
     setupSystemMenu(window);
+    assert(pendingInput.size() == 1);
     HMENU menu = GetSystemMenu(window, FALSE);
     auto selected = [&](UINT mode) {
         assert(relativeMouse == (mode == relativeMode));
@@ -30,12 +33,17 @@ static void checkMouseMenu() {
         }
     };
     selected(wan ? absoluteMode : relativeMode);
-    for (UINT mode : {relativeMode, absoluteMode, relativeMode}) {
+    for (UINT mode : {relativeMode, absoluteMode, absoluteMode, relativeMode}) {
+        bool previous = relativeMouse;
+        size_t size = pendingInput.size();
         procedure(window, WM_SYSCOMMAND, mode, 0);
         selected(mode);
+        if (relativeMouse != previous) {
+            assert(pendingInput.size() == size + 1);
+            assert((pendingInput.back() == InputPacket{5, Byte(relativeMouse)}));
+        } else assert(pendingInput.size() == size);
         captured = window;
         pendingInput = {{3}};
-        inputOffset = 0;
         procedure(window, WM_MOUSEMOVE, 0, MAKELPARAM(0, 0));
         procedure(window, WM_LBUTTONDOWN, 0, MAKELPARAM(0, 0));
         procedure(window, WM_LBUTTONUP, 0, MAKELPARAM(0, 0));
@@ -60,20 +68,13 @@ static void checkCursorEdges() {
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     assert(window);
     auto image = std::make_shared<CursorImage>(48, 48, 8, 12, std::vector<uint32_t>(48*48, 0xffffffff));
+    relativeMouse = false;
     remoteCursor.latest = {image, std::nullopt};
     remoteCursor.refresh(window, true);
     assert(!remoteCursor.layer.image);
 
-    // 相对模式使用远端位置，绝对模式使用本地位置。
+    // 捕获后无需等待板端回传位置。
     captured = window;
-    relativeMouse = true;
-    remoteCursor.latest.pos = POINT{100, 200};
-    remoteCursor.refresh(window);
-    assert(remoteCursor.layer.image == image);
-    remoteCursor.latest.pos.reset();
-    remoteCursor.refresh(window);
-    assert(!remoteCursor.layer.image);
-    relativeMouse = false;
     pendingInput = {{1}};
     inputOffset = 0;
     RECT r = frameRect({0, 0, 640, 480}, width, height);
@@ -87,6 +88,22 @@ static void checkCursorEdges() {
     captured = nullptr;
     remoteCursor.update(window);
     assert(!remoteCursor.layer.image);
+    remoteCursor.latest.pos = POINT{100, 200};
+    remoteCursor.refresh(window);
+    assert(remoteCursor.layer.image == image);
+
+    // 切到相对模式后，迟到的光标消息不能重新显示图层。
+    procedure(window, WM_SYSCOMMAND, relativeMode, 0);
+    assert(!remoteCursor.layer.image);
+    remoteCursor.latest = {image, POINT{120, 210}};
+    remoteCursor.refresh(window);
+    assert(!remoteCursor.layer.image);
+    procedure(window, WM_SYSCOMMAND, absoluteMode, 0);
+    remoteCursor.refresh(window);
+    assert(!remoteCursor.layer.image);
+    remoteCursor.latest = {image, POINT{150, 230}};
+    remoteCursor.refresh(window);
+    assert(remoteCursor.layer.image == image);
     remoteCursor.close();
     DestroyWindow(window);
 }
