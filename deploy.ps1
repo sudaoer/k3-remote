@@ -8,7 +8,7 @@ $files = @(
     "$PSScriptRoot/server/k3_cursor.py"
     "$PSScriptRoot/kernel/load-vkms.sh"
 )
-foreach ($name in 'k3-remote', 'k3-drm', 'k3-venc', 'k3-pointer.so', 'drm_shmem_helper.ko', 'vkms.ko') {
+foreach ($name in 'k3-remote', 'k3-drm', 'k3-venc', 'drm_shmem_helper.ko', 'vkms.ko') {
     $path = Join-Path $PSScriptRoot "out/$name"
     if (Test-Path -LiteralPath $path -PathType Leaf) { $files += $path }
 }

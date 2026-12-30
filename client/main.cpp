@@ -75,7 +75,9 @@ static constexpr UINT capturedKey = WM_APP + 2;
 static constexpr UINT inputReady = WM_APP + 4;
 static constexpr UINT ttyBase = 0x1000;
 static constexpr UINT originalSize = 0x1100;
-static bool fullscreen;
+static constexpr UINT absoluteMode = 0x1110;
+static constexpr UINT relativeMode = 0x1120;
+static bool fullscreen, relativeMouse;
 
 static thread_local const std::atomic_bool *startupCancel;
 static std::atomic_bool closing;
@@ -419,8 +421,6 @@ static RECT frameRect(const RECT &client, int sourceW, int sourceH) {
     return {x, y, x + w, y + h};
 }
 
-static bool confineMouse(HWND window);
-static void releaseInput(HWND window);
 #include "cursor.h"
 
 static bool rawMouse(HWND target) {
@@ -437,7 +437,7 @@ static bool confineMouse(HWND window) {
     if (!GetClientRect(window, &r) || IsRectEmpty(&r)) return false;
     r = frameRect(r, width, height);
     MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&r), 2);
-    if (remoteCursor.shown.locked) {
+    if (relativeMouse) {
         POINT p;
         if (!GetCursorPos(&p)) return false;
         r.left = std::clamp(p.x, r.left, r.right - 1);
@@ -445,7 +445,7 @@ static bool confineMouse(HWND window) {
         r.right = r.left + 1;
         r.bottom = r.top + 1;
     }
-    return rawMouse(remoteCursor.shown.locked ? window : nullptr) && ClipCursor(&r);
+    return rawMouse(relativeMouse ? window : nullptr) && ClipCursor(&r);
 }
 
 static void releaseInput(HWND window) {
@@ -473,6 +473,15 @@ static void captureInput(HWND window) {
     else {
         SetCursor(nullptr);
         remoteCursor.update(window);
+    }
+}
+
+static void setMouseMode(HWND window, UINT mode) {
+    relativeMouse = mode == relativeMode;
+    CheckMenuRadioItem(GetSystemMenu(window, FALSE), absoluteMode, relativeMode, mode, MF_BYCOMMAND);
+    if (captured == window) {
+        if (confineMouse(window)) remoteCursor.update(window);
+        else releaseInput(window);
     }
 }
 
@@ -581,6 +590,10 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             setOriginalSize(window);
             return 0;
         }
+        if (id == absoluteMode || id == relativeMode) {
+            setMouseMode(window, id);
+            return 0;
+        }
         if (id < ttyBase || id >= ttyBase + 12 * 16) break;
         releaseInput(window);
         int index = (id - ttyBase) / 16;
@@ -684,7 +697,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_INPUT: {
-        if (captured == window && remoteCursor.shown.locked && GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT) {
+        if (captured == window && relativeMouse && GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT) {
             RAWINPUT raw{};
             UINT size = sizeof raw;
             if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size,
@@ -696,12 +709,12 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: {
         bool down = msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN;
-        if (msg == WM_MOUSEMOVE && captured == window && remoteCursor.shown.locked) return 0;
+        if (msg == WM_MOUSEMOVE && captured == window && relativeMouse) return 0;
         if (fullscreen && msg == WM_MOUSEMOVE && !buttons[1] && !buttons[2] && !buttons[3] &&
             revealBar(window, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return 0;
         if (!captured && down) captureInput(window);
         if (captured != window) return 0;
-        if (!remoteCursor.shown.locked) {
+        if (!relativeMouse) {
             RECT r;
             GetClientRect(window, &r);
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -772,6 +785,24 @@ static LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(window, msg, wp, lp);
 }
 
+static void setupSystemMenu(HWND window) {
+    HMENU menu = GetSystemMenu(window, FALSE);
+    InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_STRING, originalSize, L"恢复原始大小");
+    HMENU modes = CreatePopupMenu();
+    AppendMenuW(modes, MF_STRING, absoluteMode, L"绝对模式");
+    AppendMenuW(modes, MF_STRING, relativeMode, L"相对模式");
+    InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_POPUP, reinterpret_cast<UINT_PTR>(modes), L"鼠标模式");
+    setMouseMode(window, wan ? absoluteMode : relativeMode);
+    HMENU terminals = CreatePopupMenu();
+    for (int i = 0; i < 12; ++i) {
+        wchar_t label[16];
+        swprintf(label, std::size(label), L"TTY %d", i + 1);
+        AppendMenuW(terminals, MF_STRING, ttyBase + i * 16, label);
+    }
+    InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_POPUP,
+                reinterpret_cast<UINT_PTR>(terminals), L"切换虚拟终端");
+}
+
 static int display(bool startFullscreen, const wchar_t *board, std::thread &reader) {
     WNDCLASSW wc{};
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -794,16 +825,7 @@ static int display(bool startFullscreen, const wchar_t *board, std::thread &read
         return 1;
     }
     SetWindowTextW(connectionBar, board);
-    HMENU terminals = CreatePopupMenu();
-    for (int i = 0; i < 12; ++i) {
-        wchar_t label[16];
-        swprintf(label, std::size(label), L"TTY %d", i + 1);
-        AppendMenuW(terminals, MF_STRING, ttyBase + i * 16, label);
-    }
-    HMENU menu = GetSystemMenu(window, FALSE);
-    InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_STRING, originalSize, L"恢复原始大小");
-    InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_POPUP,
-                reinterpret_cast<UINT_PTR>(terminals), L"切换虚拟终端");
+    setupSystemMenu(window);
     setOriginalSize(window);
     ShowWindow(window, SW_SHOW);
     if (startFullscreen) toggleFullscreen(window);
@@ -920,14 +942,8 @@ int wmain(int argc, wchar_t **argv) {
         if (!result) printf("已解码 %s %d x %d，%zu 字节。\n",
                             avcodec_get_name(codecId), frame.w, frame.h, frame.pixels.size());
     } else {
-        audio = std::thread([] {
-            playAudio(sound, videoClock.offsetUs, wan);
-            if (datagram == INVALID_SOCKET) remoteCursor.unlock();
-        });
-        if (datagram != INVALID_SOCKET) cursors = std::thread([] {
-            receiveCursors(sound);
-            remoteCursor.unlock();
-        });
+        audio = std::thread(playAudio, sound, std::cref(videoClock.offsetUs), wan);
+        if (datagram != INVALID_SOCKET) cursors = std::thread(receiveCursors, sound);
         result = display(settings.fullscreen, gui ? settings.board.c_str() : argv[1], reader);
     }
     closing = true;

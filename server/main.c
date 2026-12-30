@@ -87,7 +87,7 @@ static void session(int fd, int audio, int udp)
         return;
     }
     int layout[2];
-    // 正向接收桌面布局和指针锁定状态，反向向编码器传递解码反馈。
+    // 正向接收桌面布局，反向向编码器传递解码反馈。
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, layout))
         return;
     pid_t encoder = fork();
@@ -106,7 +106,7 @@ static void session(int fd, int audio, int udp)
     size_t report_size = udp_video ? 16 : 8;
     uint64_t last_feedback = now_us(), last_input = 0;
     size_t used = 0, received = 0;
-    int mapped = 0, relative = 0;
+    int mapped = 0;
     while (!stopping && waitpid(encoder, NULL, WNOHANG) == 0) {
         if (target_kbps && now_us() - last_feedback > 12000000) {
             fprintf(stderr, "解码回执超时，关闭广域网会话。\n");
@@ -122,10 +122,6 @@ static void session(int fd, int audio, int udp)
         if (client[1].revents & POLLIN) {
             char line[128] = {0};
             ssize_t length = read(layout[0], line, sizeof line - 1);
-            if (length == 1 && (line[0] == 3 || line[0] == 4)) {
-                relative = line[0] == 3;
-                continue;
-            }
             if (length <= 0 ||
                 sscanf(line, "%d%d%d%d%d%d", &offset_x, &offset_y, &remote_w, &remote_h,
                        &desktop_w, &desktop_h) != 6 ||
@@ -161,7 +157,7 @@ static void session(int fd, int audio, int udp)
             break;
         used += n;
         if (used == sizeof packet) {
-            if (mapped && packet[0] != (relative ? 1 : 4)) {
+            if (mapped) {
                 input_event(packet, width, height);
                 if (target_kbps && now_us() - last_input >= 50000) {
                     struct FrameReport activity = {0};

@@ -89,7 +89,6 @@ struct RemoteCursor {
     struct State {
         std::shared_ptr<const CursorImage> image;
         std::optional<POINT> pos;
-        bool locked{};
     } latest, shown;
     std::mutex lock;
     HWND host{};
@@ -98,13 +97,6 @@ struct RemoteCursor {
 
     void notify() {
         if (host && !posted) posted = PostMessageW(host, cursorChanged, 0, 0) != FALSE;
-    }
-
-    void unlock() {
-        std::lock_guard guard(lock);
-        if (!latest.locked) return;
-        latest.locked = false;
-        notify();
     }
 
     void moveLocal(HWND window, POINT pos, RECT r) {
@@ -116,12 +108,12 @@ struct RemoteCursor {
         if (host != window) return;
         RECT client{};
         const auto &s = shown.image;
-        if (!s || shown.locked || !GetClientRect(window, &client) || IsRectEmpty(&client) || IsIconic(window)) {
+        if (!s || !GetClientRect(window, &client) || IsRectEmpty(&client) || IsIconic(window)) {
             layer.hide();
             return;
         }
         RECT r = frameRect(client, width, height);
-        if (captured == window) {
+        if (captured == window && !relativeMouse) {
             POINT p;
             if (GetCursorPos(&p) && ScreenToClient(window, &p)) moveLocal(window, p, r);
             else layer.hide();
@@ -142,10 +134,8 @@ struct RemoteCursor {
             state = latest;
         }
         bool changed = state.image != shown.image;
-        bool modeChanged = state.locked != shown.locked;
         shown = std::move(state);
-        if (modeChanged && captured == window && !confineMouse(window)) releaseInput(window);
-        else if (changed || modeChanged || captured != window) update(window);
+        if (changed || relativeMouse || captured != window) update(window);
     }
 
     void close() {
@@ -168,7 +158,7 @@ static bool receiveCursor(SOCKET socket, uint64_t bytes) {
         return false;
     std::shared_ptr<CursorImage> shape;
     POINT pos{};
-    if (type == 0 || type == 3 || type == 4) {
+    if (type == 0) {
         if (bytes != 1) return false;
     } else if (type == 1) {
         uint16_t a[4];
@@ -187,8 +177,7 @@ static bool receiveCursor(SOCKET socket, uint64_t bytes) {
     auto &cursor = remoteCursor;
     std::lock_guard guard(cursor.lock);
     if (cursor.stopped) return true;
-    if (type == 3 || type == 4) cursor.latest.locked = type == 3;
-    else if (type == 2) cursor.latest.pos = pos;
+    if (type == 2) cursor.latest.pos = pos;
     else if (type == 1) cursor.latest.image = std::move(shape);
     else {
         cursor.latest.image.reset();
