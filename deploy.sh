@@ -108,10 +108,6 @@ if [ "$1" = uninstall ]; then
 fi
 
 test "$1" = install
-case "$(uname -r) $(uname -v)" in
-    "6.18.3-generic #1.0.11.4 "*) ;;
-    *) echo "当前内核与 VKMS 构建版本不匹配" >&2; exit 1 ;;
-esac
 test -c /dev/dri/card2
 test -x /usr/bin/lxqt-session
 test -x /usr/bin/labwc
@@ -143,6 +139,7 @@ for file in $programs $modules $scripts; do
         cp "$app/$file" .
     fi
 done
+sh ./load-vkms.sh --check
 if ! command -v wlr-randr >/dev/null || ! command -v pactl >/dev/null || ! command -v parec >/dev/null ||
    ! python3 -c 'import ctypes; ctypes.CDLL("libopus.so.0")' 2>/dev/null; then
     sudo -n apt-get update </dev/null

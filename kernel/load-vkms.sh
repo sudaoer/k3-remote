@@ -1,9 +1,18 @@
 #!/bin/sh
 set -eu
-case "$(uname -r) $(uname -v)" in
-    "6.18.3-generic #1.0.11.4 "*) ;;
-    *) echo "当前内核与 VKMS 构建版本不匹配" >&2; exit 1 ;;
+release=$(uname -r)
+case "$release $(uname -v)" in
+    "6.18.3-generic #1.0.11.4 "*|"6.18.58-generic #1.1.1.4 "*) ;;
+    *) echo "不支持当前内核 $(uname -rv)" >&2; exit 1 ;;
 esac
+for module in ./drm_shmem_helper.ko ./vkms.ko; do
+    vermagic=$(modinfo -F vermagic "$module")
+    if [ "${vermagic%% *}" != "$release" ]; then
+        echo "$module 与当前内核 $release 不匹配，请重新构建内核模块" >&2
+        exit 1
+    fi
+done
+if [ "${1:-}" = --check ]; then exit 0; fi
 if [ ! -d /sys/module/vkms ]; then
     if [ ! -d /sys/module/drm_shmem_helper ]; then
         sudo -n insmod ./drm_shmem_helper.ko

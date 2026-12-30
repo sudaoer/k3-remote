@@ -1,6 +1,6 @@
 # K3 远程显示器
 
-适用于 SpacemiT K3 Pico-ITX 和 Bianbu 4.0.9 的 labwc Wayland 桌面。板端使用 [K3 VPU 支持的五种编码](https://github.com/spacemit-com/docs-buildroot/blob/main/zh/k3_buildroot/media/mpp/03-VPU.md#12-编码规格4cores1ghz)。Windows 客户端优先使用 FFmpeg D3D11VA 硬解 H.264、H.265 和 VP9，由 D3D11 视频处理器直接将解码纹理转换、缩放到 DXGI 交换链。VP8、MJPEG 或设备不支持硬解时使用 FFmpeg 软件解码、libswscale 和 GDI。
+适用于 SpacemiT K3 Pico-ITX 上 Bianbu 4.0.9 和 4.0.10 的 labwc Wayland 桌面。板端使用 [K3 VPU 支持的五种编码](https://github.com/spacemit-com/docs-buildroot/blob/main/zh/k3_buildroot/media/mpp/03-VPU.md#12-编码规格4cores1ghz)。Windows 客户端优先使用 FFmpeg D3D11VA 硬解 H.264、H.265 和 VP9，由 D3D11 视频处理器直接将解码纹理转换、缩放到 DXGI 交换链。VP8、MJPEG 或设备不支持硬解时使用 FFmpeg 软件解码、libswscale 和 GDI。
 
 ## 使用
 
@@ -143,7 +143,14 @@ WLR_NO_HARDWARE_CURSORS=1
 GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=xdg-shell, QT_DISABLE_SHADER_DISK_CACHE=1, WLR_LIBINPUT_NO_DEVICES=1, WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card2:/dev/dri/card3, WLR_WL_DRM_DEVICE=/dev/dri/card1, WLR_NO_HARDWARE_CURSORS=1
 ```
 
-模块仅适用于本机的 Bianbu 内核 `6.18.3-generic #1.0.11.4`。首次部署到相同版本或重新构建时，在项目根目录执行以下命令。
+构建脚本根据板端正在运行的内核选择源码和头文件。可用 `ssh k3 'uname -rv'` 核对版本。
+
+| Bianbu | 内核及构建号 | 进迭时空内核源码 |
+|---|---|---|
+| 4.0.10 | `6.18.58-generic #1.1.1.4` | [e89d8d68c](https://github.com/spacemit-com/linux-6.18/commit/e89d8d68c2bbc68c79f2f8fb15167ae10c429239) |
+| 4.0.9 | `6.18.3-generic #1.0.11.4` | [010bb57f2](https://github.com/spacemit-com/linux-6.18/commit/010bb57f2d13304633364d4e99418d64ac502743) |
+
+首次部署或升级内核后，先启动到目标内核，再在项目根目录执行以下命令。
 
 ```powershell
 .\build.ps1
@@ -155,11 +162,11 @@ ssh k3 'systemctl is-active k3-vkms sddm'
 .\run.ps1 -Test
 ```
 
-已有构建产物时，可直接运行 `.\deploy.ps1`。脚本优先使用本地 `out/` 中的板端程序和模块，缺少的文件沿用板端 `~/k3-remote/` 中的版本。更新模块后需重新部署并重启。
+已有匹配的构建产物时，可直接运行 `.\deploy.ps1`。脚本优先使用本地 `out/` 中的板端程序和模块，缺少的文件沿用板端 `~/k3-remote/` 中的版本。部署和加载时都会检查两个模块的 `vermagic` 中的内核版本。版本不符时，请重新运行 `.\kernel\build.ps1` 和 `.\deploy.ps1`，然后重启板子。
 
 运行 `.\uninstall.ps1` 会停止串流、禁用并移除开机服务、删除项目的登录配置和两个安装目录中的项目文件。旧版手工写入 `~/.config/labwc/environment` 的三项显示设置与上文完全一致时，脚本会将这三项恢复为 LXQt 模板的原状。其他用户文件、自定义 SDDM 配置及系统依赖包保留。已加载的模块保留至重启。部署和卸载均支持 `-Board`，不会自动重启板子或 SDDM。
 
-模块构建脚本下载[进迭时空官方内核源码](https://github.com/spacemit-com/linux-6.18/commit/010bb57f2d13304633364d4e99418d64ac502743)与[同版内核头文件包](https://archive.spacemit.com/bianbu4/pool/main/l/linux-riscv-spacemit-generic/)，读取板上内核配置并缓存到 `kernel/cache/`。Docker 校验源码、配置和符号版本表后交叉编译，输出至 `out/`，再将两个模块及加载脚本上传至板端 `~/k3-remote/`。加载外部模块会设置内核的 out-of-tree 标记。
+模块构建脚本下载表中对应的源码与[同版内核头文件包](https://archive.spacemit.com/bianbu4/pool/main/l/linux-riscv-spacemit-generic/)，读取板上内核配置，按内核包版本分别缓存到 `kernel/cache/`。Docker 校验源码、头文件包、配置和符号版本表后交叉编译，输出至 `out/`，再将两个模块及加载脚本上传至板端 `~/k3-remote/`。加载外部模块会设置内核的 out-of-tree 标记。
 
 ## 工作方式
 
